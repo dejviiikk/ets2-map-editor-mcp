@@ -54,7 +54,9 @@ const jobs = new Map();
 let editor;
 
 async function start(program, args, cwd, output = 'ignore') {
-  const child = spawn(program, args, { cwd, windowsHide: program !== exe, stdio: ['ignore', output, output] });
+  const child = spawn(program, args, {
+    cwd, detached: program === exe, windowsHide: program !== exe, stdio: ['ignore', output, output]
+  });
   await new Promise((resolve, reject) => {
     child.once('spawn', resolve);
     child.on('error', reject);
@@ -205,9 +207,10 @@ tool('write_definition', 'Create one new UTF-8 definition in the mod draft. Exis
 });
 
 tool('list_map_files', 'List map headers and sector files saved by the editor in mod/user_map. Optionally select a map folder and page through results.', {
-  map: segment.optional(), offset: z.number().int().min(0).optional()
-}, async ({ map, offset = 0 }) => {
-  const root = path.join(home, 'mod', 'user_map');
+  map: segment.optional(), offset: z.number().int().min(0).optional(),
+  editorHome: editorHomeSchema
+}, async ({ map, offset = 0, editorHome }) => {
+  const root = path.join(resolveEditorHome(editorHome, home, work), 'mod', 'user_map');
   const roots = [path.join(root, 'map'), root];
   const names = [];
   for (const candidate of roots) {
@@ -299,6 +302,11 @@ tool('launch_editor', 'Open ETS2 Map Editor. Set map to europe for -edit europe.
   if (forceMods) args.push('-force_mods');
   args.push('-unlimitedlog');
   editor = await start(exe, args, path.dirname(exe));
+  const launched = editor;
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  if (launched.exitCode !== null || launched.signalCode !== null) {
+    throw new Error(`ETS2 exited during launch (code ${launched.exitCode}, signal ${launched.signalCode}). Check Steam and the isolated editor log.`);
+  }
   return { pid: editor.pid, args, home: selectedHome, state: 'started', verifyWith: 'editor_startup_timing' };
 });
 
