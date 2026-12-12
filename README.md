@@ -34,6 +34,7 @@ Start a new local session and check `/mcp`. Other MCP clients can launch `node` 
 
 - Start with `ets2_status`. Use `list_archives`, `extract_archive` and `extraction_status` to find and unpack game assets. Browse with `list_definition_directory` and read definitions with `read_definition`.
 - Use `preview_map_area` to inspect a saved map or draft. X increases to the right, Z down, and Y is elevation.
+- Use `list_map_drafts` to see completed drafts and their sectors. Supply `label` to `place_map_items` to identify a new draft.
 - Use `search_model_definitions` to look up model tokens and PMD paths. Model placement always validates the variant and look against the geometry. With an extracted `def.scs`, the server can locate installed stock models automatically. Supply the archive and PMD as `metadata` for ambiguous definitions or direct archive selection. Omit `variant` or `look` to use the first available value, which is returned in the result.
 - Use `place_map_items` to write a new draft. Supply an editor map or draft as the source, or omit it to start from an empty map. A terrain strip takes two points, a material token and widths in meters. Prefab placement needs matching PMD, PMG and PPD assets in the selected archive.
 - Use `stage_map_in_editor` to copy a draft under a unique map name. Set `editorHome: "fast"` in both this tool and `launch_editor` for a separate, Workshop-free editor home. To test with local dependencies such as ProMods, supply the absolute path to an isolated ETS2 home or its parent instead.

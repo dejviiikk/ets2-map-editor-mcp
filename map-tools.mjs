@@ -117,6 +117,30 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     return { directory, ...meta };
   }
 
+  tool('list_map_drafts', 'List completed draft IDs, labels and sector names without changing map files. Optionally filter by an exact sector name, for example sec-0043+0011.', {
+    sector: z.string().regex(/^sec[+-]\d{4}[+-]\d{4}$/).optional()
+  }, async ({ sector }) => {
+    const folders = await fs.readdir(maps, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const drafts = [];
+    for (const folder of folders) {
+      if (!folder.isDirectory() || !draftId.safeParse(folder.name).success) continue;
+      try {
+        const { directory, mapName, label, view } = await draft(folder.name);
+        const files = await fs.readdir(path.join(directory, mapName));
+        const sectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();
+        if (sector && !sectors.includes(sector)) continue;
+        const { mtime } = await fs.stat(path.join(directory, 'map.json'));
+        drafts.push({ draftId: folder.name, mapName, label: label ?? null, view, sectors, modified: mtime });
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    return { total: drafts.length, drafts: drafts.sort((a, b) => b.modified - a.modified) };
+  });
+
   async function sourcePath(source) {
     if (!source) return null;
     if (source.kind === 'draft') {
@@ -144,8 +168,8 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
   }, async ({ source, view }) => preview(await runWorker(worker, { source: await sourcePath(source), view }), view));
 
   tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Models always validate variant and look against game assets. Omit variant or look to use the first available value. Omit metadata to resolve the model from an extracted def.scs. Prefabs require archive, PMD and PPD.', {
-    source: sourceMap.optional(), view, placements
-  }, async ({ source, view, placements }) => {
+    source: sourceMap.optional(), view, placements, label: z.string().trim().min(1).max(160).optional()
+  }, async ({ source, view, placements, label }) => {
     const sourceFile = await sourcePath(source);
     const id = crypto.randomUUID();
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
@@ -164,7 +188,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     const writtenSectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();
     const response = await preview(result, view, { draftId: id, mapName, directory, writtenSectors });
     await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
-    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName }), { flag: 'wx' });
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName, label, view }), { flag: 'wx' });
     return response;
   });
 
