@@ -46,3 +46,15 @@ The PNG shows item positions and road segments schematically. Inspect model appe
 ## License
 
 GPL-2.0. The map worker uses [TruckLib](https://github.com/sk-zk/TruckLib). ETS2 and SCS tools are distributed separately by SCS Software.
+
+## Editing an existing map
+
+1. Use a completed draft, or snapshot a saved standalone editor map with `import_editor_draft`.
+2. Read object UIDs from `preview_map_area` or look them up exactly with `select_map_items`.
+3. Use `edit_map_items` with that draft ID and a batch of operations. The tool writes a new revision and returns the SHA-256 changes by sector file.
+4. `map_draft_history` returns the parent as `undoDraftId`. Preview, stage or continue editing from that ID to undo. History works across sessions and branches.
+5. To update your own existing sector directory, call `prepare_sector_update` with the revision and the directory. It checks every affected sector against the parent. With `checkOnly: false`, it builds a replacement copy for review, leaving the live directory intact.
+
+Operations include model move, absolute Y-axis rotation, scale, shadows, validated variant/look or asset replacement, and deletion of models, roads, terrain and prefabs. Road operations include type and terrain-width changes, node movement, connecting a free segment end to a free start, and attachment of a free road endpoint to a coincident prefab node. Provide a road type to bridge endpoints at different positions. Use `closed: true` on a new road chain with at least three distinct points to create a loop.
+
+Run `npm test` after building the map worker. The Windows GitHub Actions workflow runs the sector regression without requiring an ETS2 installation. Rendering and game validation still require ETS2.

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -26,6 +27,22 @@ const archiveName = z.string().regex(/^[\w.-]+\.scs$/i);
 const pmdPath = z.string().regex(/^\/(?:[\w-]+\/)*[\w.-]+\.pmd$/i);
 const ppdPath = z.string().regex(/^\/(?:[\w-]+\/)*[\w.-]+\.ppd$/i);
 const modelSource = z.object({ archive: archiveName, modelPath: pmdPath });
+const uid = z.string().regex(/^(?:0x)?[a-f\d]{1,16}$/i).transform(value =>
+  value.toLowerCase().replace(/^0x/, '').padStart(16, '0'));
+const endpoint = z.object({ uid, end: z.enum(['start', 'end']) });
+const edits = z.array(z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('moveModel'), uid, position: point }),
+  z.object({ kind: z.literal('rotateModel'), uid, yawDegrees: z.number().min(-360).max(360) }),
+  z.object({ kind: z.literal('delete'), uid }),
+  z.object({ kind: z.literal('updateModel'), uid, asset: token.optional(), variant: token.optional(),
+    look: token.optional(), metadata: modelSource.optional(), shadows: z.boolean().optional(),
+    scale: z.object({ x: z.number().positive().max(100), y: z.number().positive().max(100), z: z.number().positive().max(100) }).optional() }),
+  z.object({ kind: z.literal('updateRoad'), uid, asset: token.optional(),
+    leftSize: z.number().min(0).max(1000).optional(), rightSize: z.number().min(0).max(1000).optional() }),
+  z.object({ kind: z.literal('moveRoadNode'), endpoint, position: point }),
+  z.object({ kind: z.literal('connectRoads'), uid, otherUid: uid, asset: token.optional() }),
+  z.object({ kind: z.literal('attachRoad'), uid, endpoint, node: z.number().int().min(0).max(255) })
+])).min(1).max(50);
 const sourceMap = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('editor'), name, editorHome: editorHomeSchema }),
   z.object({ kind: z.literal('draft'), id: draftId })
@@ -36,13 +53,20 @@ const placements = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('prefab'), asset: token, position: point, variant: token,
     look: token, yawDegrees: z.number().min(-360).max(360).default(0),
     metadata: modelSource, descriptor: ppdPath }),
-  z.object({ kind: z.literal('road'), asset: token, points: z.array(point).min(2).max(30),
+  z.object({ kind: z.literal('road'), asset: token, points: z.array(point).min(2).max(30), closed: z.boolean().optional(),
     attachTo: z.object({ uid: z.string().regex(/^[a-f\d]{1,16}$/i), node: z.number().int().min(0).max(255) }).optional() }),
   z.object({ kind: z.literal('terrain'), asset: token, points: z.tuple([point, point]),
     leftSize: z.number().min(0).max(1000), rightSize: z.number().min(0).max(1000) })
 ])).min(1).max(20).superRefine((items, ctx) => {
   items.forEach((item, index) => {
     if (item.kind === 'model' || item.kind === 'prefab') return;
+    if (item.kind === 'road' && item.closed &&
+        (item.attachTo || item.points.length < 3 || Math.hypot(
+          item.points[0].x - item.points.at(-1).x, item.points[0].z - item.points.at(-1).z
+        ) < 1)) {
+      ctx.addIssue({ code: 'custom', path: [index, 'points'],
+        message: 'A loop needs at least three points, with the last distinct from the first and no attachTo.' });
+    }
     if (item.kind === 'road' && item.attachTo && item.points.length !== 2) {
       ctx.addIssue({ code: 'custom', path: [index, 'points'], message: 'A road attached to a prefab takes exactly two points.' });
     }
@@ -111,10 +135,29 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     archive: path.join(game, archive), assetPath: modelPath
   } }));
 
-  async function draft(id) {
-    const directory = path.join(maps, id);
+  async function draft(id, includeArchived = false) {
+    let directory = path.join(maps, id);
+    if (includeArchived && !(await fs.access(directory).then(() => true, () => false))) {
+      directory = path.join(work, 'archived-map-drafts', id);
+    }
     const meta = JSON.parse(await fs.readFile(path.join(directory, 'map.json'), 'utf8'));
     return { directory, ...meta };
+  }
+
+  async function sectorHashes(directory) {
+    const hashes = {};
+    for (const file of await fs.readdir(directory)) {
+      if (sectorFile.test(file)) {
+        hashes[file] = createHash('sha256').update(await fs.readFile(path.join(directory, file))).digest('hex');
+      }
+    }
+    return hashes;
+  }
+
+  function sectorChanges(before, after) {
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()
+      .filter(file => before[file] !== after[file])
+      .map(file => ({ file, before: before[file] ?? null, after: after[file] ?? null }));
   }
 
   tool('list_map_drafts', 'List completed draft IDs, labels and sector names without changing map files. Optionally filter by an exact sector name, for example sec-0043+0011.', {
@@ -144,7 +187,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
   async function sourcePath(source) {
     if (!source) return null;
     if (source.kind === 'draft') {
-      const { directory, mapName } = await draft(source.id);
+      const { directory, mapName } = await draft(source.id, true);
       return path.join(directory, mapName + '.mbd');
     }
     const root = path.join(resolveEditorHome(source.editorHome, home, work), 'mod', 'user_map');
@@ -167,10 +210,122 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     source: sourceMap, view
   }, async ({ source, view }) => preview(await runWorker(worker, { source: await sourcePath(source), view }), view));
 
+  tool('select_map_items', 'Find supported map objects by exact UID. Returns positions, road endpoints and editable properties independent of the current view.', {
+    source: sourceMap, uids: z.array(uid).min(1).max(60)
+  }, async ({ source, uids }) => {
+    const result = await runWorker(worker, { source: await sourcePath(source), select: uids });
+    return { items: result.items, missing: uids.filter(id => !result.items.some(item => item.uid === id)) };
+  });
+
+  tool('import_editor_draft', 'Snapshot a saved standalone editor map and its sectors as an editable baseline. Save and close the map in the editor first.', {
+    map: name, editorHome: editorHomeSchema, label: z.string().trim().min(1).max(160).optional()
+  }, async ({ map, editorHome, label }) => {
+    const source = await sourcePath({ kind: 'editor', name: map, editorHome });
+    const original = path.join(path.dirname(source), map);
+    const before = await sectorHashes(original);
+    const header = await fs.readFile(source);
+    const id = crypto.randomUUID();
+    const directory = path.join(maps, id);
+    const sectors = path.join(directory, map);
+    await fs.mkdir(sectors, { recursive: true });
+    await fs.writeFile(path.join(directory, map + '.mbd'), header, { flag: 'wx' });
+    for (const [file, hash] of Object.entries(before)) {
+      const bytes = await fs.readFile(path.join(original, file));
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) {
+        throw new Error('Editor saved during import. Close the map and retry.');
+      }
+      await fs.writeFile(path.join(sectors, file), bytes, { flag: 'wx' });
+    }
+    if (!header.equals(await fs.readFile(source)) ||
+        sectorChanges(before, await sectorHashes(original)).length) {
+      throw new Error('Editor saved during import. Close the map and retry.');
+    }
+    await runWorker(worker, { source: path.join(directory, map + '.mbd'), select: [] });
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName: map, label }), { flag: 'wx' });
+    return { draftId: id, mapName: map, directory };
+  });
+
+  tool('edit_map_items', 'Apply a batch of UID edits to an existing draft and save a new immutable revision. Returns a preview and exact sector-file changes.', {
+    draftId, edits, view, label: z.string().trim().min(1).max(160).optional()
+  }, async ({ draftId, edits, view, label }) => {
+    const parent = await draft(draftId, true);
+    const source = path.join(parent.directory, parent.mapName + '.mbd');
+    const before = await sectorHashes(path.join(parent.directory, parent.mapName));
+    const operations = edits.map(edit => {
+      if (edit.kind !== 'updateModel') return edit;
+      if ((edit.asset || edit.variant || edit.look) && !edit.metadata) {
+        throw new Error('Supply archive and PMD metadata to change a model asset, variant or look.');
+      }
+      return edit.metadata ? { ...edit, archive: path.join(game, edit.metadata.archive),
+        modelPath: edit.metadata.modelPath } : edit;
+    });
+    const id = crypto.randomUUID();
+    const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
+    const directory = path.join(maps, id);
+    const result = await runWorker(worker, { source, output: directory, name: mapName, view, edits: operations });
+    const files = sectorChanges(before, await sectorHashes(path.join(directory, mapName)));
+    const changedSectors = [...new Set(files.map(entry => sectorFile.exec(entry.file)[1]))];
+    const response = await preview(result, view, { draftId: id, parentDraftId: draftId, changedSectors, files });
+    await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({
+      mapName, label, view, parentDraftId: draftId, changedSectors, files
+    }), { flag: 'wx' });
+    return response;
+  });
+
+  tool('map_draft_history', 'Show an immutable draft lineage. The first entry is current and undoDraftId is the parent to reopen for undo.', {
+    draftId
+  }, async ({ draftId }) => {
+    const history = [];
+    const seen = new Set();
+    let id = draftId;
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const { directory, mapName, label, parentDraftId, changedSectors } = await draft(id, true);
+      history.push({ draftId: id, mapName, label, changedSectors, directory });
+      id = parentDraftId;
+    }
+    return { undoDraftId: history[1]?.draftId ?? null, history };
+  });
+
+  tool('prepare_sector_update', 'Build a replacement copy of a sector directory. Affected sectors must match the parent revision or be absent if new. Supply checkOnly for preflight.', {
+    draftId, currentDirectory: z.string().refine(value => path.isAbsolute(value)),
+    checkOnly: z.boolean().default(true)
+  }, async ({ draftId, currentDirectory, checkOnly }) => {
+    const revision = await draft(draftId);
+    if (!revision.parentDraftId) throw new Error('Select a revision from edit_map_items.');
+    const parent = await draft(revision.parentDraftId, true);
+    const before = await sectorHashes(path.join(parent.directory, parent.mapName));
+    const after = await sectorHashes(path.join(revision.directory, revision.mapName));
+    const files = sectorChanges(before, after);
+    const affected = new Set(files.map(file => sectorFile.exec(file.file)[1]));
+    const current = await sectorHashes(currentDirectory);
+    const conflicts = sectorChanges(before, current).filter(change => affected.has(sectorFile.exec(change.file)[1]));
+    if (checkOnly || conflicts.length || !files.length) return { files, conflicts, output: null };
+    const root = path.join(work, 'sector-updates');
+    await fs.mkdir(root, { recursive: true });
+    const output = await fs.mkdtemp(path.join(root, 'update-'));
+    for (const [file, hash] of Object.entries(current)) {
+      const bytes = await fs.readFile(path.join(currentDirectory, file));
+      if (createHash('sha256').update(bytes).digest('hex') !== hash) {
+        throw new Error('Sector files changed while making the snapshot. Retry.');
+      }
+      await fs.writeFile(path.join(output, file), bytes, { flag: 'wx' });
+    }
+    for (const change of files) {
+      const target = path.join(output, change.file);
+      if (change.after) await fs.copyFile(path.join(revision.directory, revision.mapName, change.file), target);
+      else await fs.unlink(target);
+    }
+    return { files, conflicts, output };
+  });
+
   tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Models always validate variant and look against game assets. Omit variant or look to use the first available value. Omit metadata to resolve the model from an extracted def.scs. Prefabs require archive, PMD and PPD.', {
     source: sourceMap.optional(), view, placements, label: z.string().trim().min(1).max(160).optional()
   }, async ({ source, view, placements, label }) => {
     const sourceFile = await sourcePath(source);
+    const parentDraftId = source?.kind === 'draft' ? source.id : undefined;
+    const before = parentDraftId ? await sectorHashes(path.join(path.dirname(sourceFile), path.parse(sourceFile).name)) : null;
     const id = crypto.randomUUID();
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
     const directory = path.join(maps, id);
@@ -186,9 +341,13 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements: verifiedPlacements });
     const files = await fs.readdir(path.join(directory, mapName));
     const writtenSectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();
-    const response = await preview(result, view, { draftId: id, mapName, directory, writtenSectors });
+    const changes = before ? sectorChanges(before, await sectorHashes(path.join(directory, mapName))) : undefined;
+    const changedSectors = changes ? [...new Set(changes.map(entry => sectorFile.exec(entry.file)[1]))] : undefined;
+    const response = await preview(result, view, { draftId: id, mapName, directory, writtenSectors,
+      parentDraftId, changedSectors, files: changes });
     await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
-    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName, label, view }), { flag: 'wx' });
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName, label, view,
+      parentDraftId, changedSectors }), { flag: 'wx' });
     return response;
   });
 

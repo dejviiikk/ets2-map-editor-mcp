@@ -22,6 +22,7 @@ try
     }
     var map = request.Source is null ? new Map() : Map.Open(request.Source);
     var added = new HashSet<ulong>();
+    foreach (var edit in request.Edits ?? []) MapEdits.Apply(map, edit);
     foreach (var placement in request.Placements ?? [])
     {
         if (placement.Kind == "prefab")
@@ -61,10 +62,19 @@ try
                 road = Road.Add(map, points[0].Vector, points[1].Vector, placement.Asset);
             }
             added.Add(road.Uid);
+            var firstRoad = road;
             foreach (var point in points.Skip(2))
             {
                 road = road.Append(point.Vector, placement.Asset);
                 added.Add(road.Uid);
+            }
+            if (placement.Closed)
+            {
+                var closing = road.Append(points[0].Vector, placement.Asset);
+                firstRoad.Node.Merge(closing.ForwardNode);
+                closing.Recalculate();
+                firstRoad.Recalculate();
+                added.Add(closing.Uid);
             }
         }
         else
@@ -106,7 +116,9 @@ try
             _ => Array.Empty<Point>()
         };
         if (points.Length == 0) continue;
-        if (points.Min(p => p.X) > view.X + view.Radius || points.Max(p => p.X) < view.X - view.Radius ||
+        var uid = item.Uid.ToString("x16");
+        if (request.Select is not null ? !request.Select.Contains(uid) :
+            points.Min(p => p.X) > view.X + view.Radius || points.Max(p => p.X) < view.X - view.Radius ||
             points.Min(p => p.Z) > view.Z + view.Radius || points.Max(p => p.Z) < view.Z - view.Radius)
             continue;
         var asset = item switch
@@ -122,7 +134,15 @@ try
             Prefab prefab => (prefab.Variant.ToString(), prefab.Look.ToString()),
             _ => ((string?)null, (string?)null)
         };
-        items.Add(new(item.Uid.ToString("x16"), item.GetType().Name, asset, points, added.Contains(item.Uid), variant, look));
+        object? properties = item switch
+        {
+            Model model => new { scale = Point.From(model.Scale), model.Shadows, rotation = new {
+                model.Node.Rotation.X, model.Node.Rotation.Y, model.Node.Rotation.Z, model.Node.Rotation.W } },
+            Road road => new { road.Length, leftSize = road.Left.Terrain.Size, rightSize = road.Right.Terrain.Size,
+                startUid = road.Node.Uid.ToString("x16"), endUid = road.ForwardNode.Uid.ToString("x16") },
+            _ => null
+        };
+        items.Add(new(uid, item.GetType().Name, asset, points, added.Contains(item.Uid), variant, look, properties));
     }
     Console.WriteLine(JsonSerializer.Serialize(new
     {
@@ -163,12 +183,13 @@ static void Validate(Placement placement, GameModel model)
         throw new InvalidDataException($"Invalid look '{placement.Look}' for {placement.Asset}. Available: {string.Join(", ", model.Looks.Select(l => l.Name))}");
 }
 
-record Request(string? Source, string? Output, string? Name, View View, Placement[]? Placements, Inspection? Inspect);
+record Request(string? Source, string? Output, string? Name, View View, Placement[]? Placements,
+    Inspection? Inspect, Edit[]? Edits, string[]? Select);
 record Inspection(string AssetPath, string Archive);
 record View(float X, float Z, float Radius);
 record Placement(string Kind, string Asset, Point? Position, Point[]? Points, string? Variant, string? Look,
     float YawDegrees, float LeftSize, float RightSize, string? ModelPath, string? Archive, string? Descriptor,
-    Connection? AttachTo, string[]? Archives);
+    Connection? AttachTo, string[]? Archives, bool Closed);
 record Connection(string Uid, ushort Node);
 record Point(float X, float Y, float Z)
 {
@@ -176,4 +197,4 @@ record Point(float X, float Y, float Z)
     public Vector3 Vector => new(X, Y, Z);
     public static Point From(Vector3 v) => new(v.X, v.Y, v.Z);
 }
-record Item(string Uid, string Type, string? Asset, Point[] Points, bool Added, string? Variant, string? Look);
+record Item(string Uid, string Type, string? Asset, Point[] Points, bool Added, string? Variant, string? Look, object? Properties);

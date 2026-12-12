@@ -8,3 +8,4 @@
 *.log
 .mcp.json
 .env
+/graphify-out/
