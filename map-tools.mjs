@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { z } from 'zod';
+import { registerGeoTools } from './geo-tools.mjs';
 
 const coordinate = z.number().min(-8_000_000).max(8_000_000);
 const point = z.object({ x: coordinate, y: coordinate, z: coordinate });
@@ -268,7 +269,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     const response = await preview(result, view, { draftId: id, parentDraftId: draftId, changedSectors, files });
     await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
     await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({
-      mapName, label, view, parentDraftId: draftId, changedSectors, files
+      mapName, label, view, parentDraftId: draftId, changedSectors, files, geography: parent.geography
     }), { flag: 'wx' });
     return response;
   });
@@ -281,8 +282,8 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     let id = draftId;
     while (id && !seen.has(id)) {
       seen.add(id);
-      const { directory, mapName, label, parentDraftId, changedSectors } = await draft(id, true);
-      history.push({ draftId: id, mapName, label, changedSectors, directory });
+      const { directory, mapName, label, parentDraftId, changedSectors, geography } = await draft(id, true);
+      history.push({ draftId: id, mapName, label, changedSectors, directory, geography });
       id = parentDraftId;
     }
     return { undoDraftId: history[1]?.draftId ?? null, history };
@@ -320,11 +321,11 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     return { files, conflicts, output };
   });
 
-  tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Models always validate variant and look against game assets. Omit variant or look to use the first available value. Omit metadata to resolve the model from an extracted def.scs. Prefabs require archive, PMD and PPD.', {
-    source: sourceMap.optional(), view, placements, label: z.string().trim().min(1).max(160).optional()
-  }, async ({ source, view, placements, label }) => {
+  async function placeItems({ source, view, placements, label, geography }) {
     const sourceFile = await sourcePath(source);
     const parentDraftId = source?.kind === 'draft' ? source.id : undefined;
+    const parent = parentDraftId ? await draft(parentDraftId, true) : null;
+    const geographicSources = geography ? [...(parent?.geography ?? []), geography] : parent?.geography;
     const before = parentDraftId ? await sectorHashes(path.join(path.dirname(sourceFile), path.parse(sourceFile).name)) : null;
     const id = crypto.randomUUID();
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
@@ -344,12 +345,18 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     const changes = before ? sectorChanges(before, await sectorHashes(path.join(directory, mapName))) : undefined;
     const changedSectors = changes ? [...new Set(changes.map(entry => sectorFile.exec(entry.file)[1]))] : undefined;
     const response = await preview(result, view, { draftId: id, mapName, directory, writtenSectors,
-      parentDraftId, changedSectors, files: changes });
+      parentDraftId, changedSectors, files: changes, provenance: geography?.provenance });
     await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
     await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName, label, view,
-      parentDraftId, changedSectors }), { flag: 'wx' });
+      parentDraftId, changedSectors, geography: geographicSources }), { flag: 'wx' });
     return response;
-  });
+  }
+
+  tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Models always validate variant and look against game assets. Omit variant or look to use the first available value. Omit metadata to resolve the model from an extracted def.scs. Prefabs require archive, PMD and PPD.', {
+    source: sourceMap.optional(), view, placements, label: z.string().trim().min(1).max(160).optional()
+  }, placeItems);
+
+  registerGeoTools(tool, { work, placeRoads: placeItems, sourceMap });
 
   tool('stage_map_in_editor', 'Copy a completed draft to the ETS2 user_map/map directory under its unique name for opening in the official editor. Run Recompute map there before using it in game.', {
     draftId, editorHome: editorHomeSchema
