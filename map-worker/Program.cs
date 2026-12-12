@@ -1,16 +1,42 @@
 using System.Numerics;
 using System.Text.Json;
 using TruckLib.ScsMap;
+using TruckLib.HashFs;
+using TruckLib.Models.Ppd;
+using GameModel = TruckLib.Models.Model;
 
 var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 try
 {
     var request = JsonSerializer.Deserialize<Request>(Console.ReadLine()!, json)!;
+    if (request.Inspect is { } inspect)
+    {
+        var metadata = ReadModel(inspect.AssetPath, inspect.Archive);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            variants = metadata.Variants.Select(v => v.Name.ToString()),
+            looks = metadata.Looks.Select(l => l.Name.ToString()),
+            size = metadata.BoundingBoxDiagonalSize
+        }, json));
+        return;
+    }
     var map = request.Source is null ? new Map() : Map.Open(request.Source);
     var added = new HashSet<ulong>();
     foreach (var placement in request.Placements ?? [])
     {
-        if (placement.Kind == "terrain")
+        if (placement.Kind == "prefab")
+        {
+            using var archive = HashFsReader.Open(placement.Archive!);
+            var descriptor = PrefabDescriptor.Open(placement.Descriptor!, archive);
+            var geometry = GameModel.Open(placement.ModelPath!, archive);
+            Validate(placement, geometry);
+            var rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, placement.YawDegrees * MathF.PI / 180);
+            var prefab = Prefab.Add(map, placement.Position!.Vector, placement.Asset, descriptor, geometry, rotation);
+            prefab.Variant = placement.Variant!;
+            prefab.Look = placement.Look!;
+            added.Add(prefab.Uid);
+        }
+        else if (placement.Kind == "terrain")
         {
             var terrain = Terrain.Add(map, placement.Points![0].Vector, placement.Points[1].Vector,
                 placement.Asset, placement.LeftSize, placement.RightSize);
@@ -18,7 +44,22 @@ try
         }
         else if (placement.Points is { Length: > 1 } points)
         {
-            var road = Road.Add(map, points[0].Vector, points[1].Vector, placement.Asset);
+            Road road;
+            if (placement.AttachTo is { } connection)
+            {
+                var uid = Convert.ToUInt64(connection.Uid, 16);
+                if (!map.MapItems.TryGetValue(uid, out var item) || item is not Prefab prefab ||
+                    connection.Node >= prefab.Nodes.Count)
+                    throw new InvalidDataException("The selected existing prefab node does not exist.");
+                var nodePosition = prefab.Nodes[connection.Node].Position;
+                if (Vector3.Distance(points[0].Vector, nodePosition) > 0.1f)
+                    throw new InvalidDataException("Use the existing prefab node position as the first road point.");
+                road = prefab.AppendRoad(connection.Node, points[1].Vector, placement.Asset);
+            }
+            else
+            {
+                road = Road.Add(map, points[0].Vector, points[1].Vector, placement.Asset);
+            }
             added.Add(road.Uid);
             foreach (var point in points.Skip(2))
             {
@@ -28,6 +69,8 @@ try
         }
         else
         {
+            if (placement.ModelPath is not null)
+                Validate(placement, ReadModel(placement.ModelPath, placement.Archive!));
             var model = Model.Add(map, placement.Position!.Vector, placement.Asset,
                 placement.Variant!, placement.Look!);
             model.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY,
@@ -60,7 +103,13 @@ try
         if (points.Min(p => p.X) > view.X + view.Radius || points.Max(p => p.X) < view.X - view.Radius ||
             points.Min(p => p.Z) > view.Z + view.Radius || points.Max(p => p.Z) < view.Z - view.Radius)
             continue;
-        var asset = item is Model m ? m.Name.ToString() : null;
+        var asset = item switch
+        {
+            Model model => model.Name.ToString(),
+            Road road => road.RoadType.ToString(),
+            Prefab prefab => prefab.Model.ToString(),
+            _ => null
+        };
         items.Add(new(item.Uid.ToString("x16"), item.GetType().Name, asset, points, added.Contains(item.Uid)));
     }
     Console.WriteLine(JsonSerializer.Serialize(new
@@ -75,12 +124,30 @@ catch (Exception error)
     Environment.ExitCode = 1;
 }
 
-record Request(string? Source, string? Output, string? Name, View View, Placement[]? Placements);
+static GameModel ReadModel(string assetPath, string archivePath)
+{
+    using var archive = HashFsReader.Open(archivePath);
+    return GameModel.Open(assetPath, archive);
+}
+
+static void Validate(Placement placement, GameModel model)
+{
+    if (!model.Variants.Any(v => v.Name.ToString() == placement.Variant))
+        throw new InvalidDataException($"Invalid variant '{placement.Variant}' for {placement.Asset}. Available: {string.Join(", ", model.Variants.Select(v => v.Name))}");
+    if (!model.Looks.Any(l => l.Name.ToString() == placement.Look))
+        throw new InvalidDataException($"Invalid look '{placement.Look}' for {placement.Asset}. Available: {string.Join(", ", model.Looks.Select(l => l.Name))}");
+}
+
+record Request(string? Source, string? Output, string? Name, View View, Placement[]? Placements, Inspection? Inspect);
+record Inspection(string AssetPath, string Archive);
 record View(float X, float Z, float Radius);
 record Placement(string Kind, string Asset, Point? Position, Point[]? Points, string? Variant, string? Look,
-    float YawDegrees, float LeftSize, float RightSize);
+    float YawDegrees, float LeftSize, float RightSize, string? ModelPath, string? Archive, string? Descriptor,
+    Connection? AttachTo);
+record Connection(string Uid, ushort Node);
 record Point(float X, float Y, float Z)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
     public Vector3 Vector => new(X, Y, Z);
     public static Point From(Vector3 v) => new(v.X, v.Y, v.Z);
 }

@@ -93,6 +93,26 @@ function definitionRoot(extraction) {
   return path.join(work, 'extracted', extraction);
 }
 
+tool('search_model_definitions', 'Search model tokens, display names and PMD paths in an extracted def archive. Returns definitions to use for inspect_model.', {
+  extraction: extractionId, query: z.string().min(1).max(200)
+}, async ({ extraction, query }) => {
+  const world = path.join(definitionRoot(extraction), 'def', 'world');
+  const results = [];
+  const needle = query.toLowerCase();
+  for (const entry of await entries(world)) {
+    if (!entry.isFile() || !/^model(?:\.[\w.-]+)?\.sii$/i.test(entry.name)) continue;
+    const data = await fs.readFile(path.join(world, entry.name), 'utf8');
+    for (const [, token, body] of data.matchAll(/\bmodel_def\s*:\s*model\.([\w]+)\s*\{([^{}]*)\}/g)) {
+      const pmd = /\bmodel_desc\s*:\s*"([^"]+\.pmd)"/i.exec(body)?.[1];
+      const name = /(?:^|\n)\s*name\s*:\s*"([^"]+)"/i.exec(body)?.[1];
+      if (pmd && [token, pmd, name].some(value => value?.toLowerCase().includes(needle))) {
+        results.push({ token, pmd, name, definition: 'def/world/' + entry.name });
+      }
+    }
+  }
+  return { total: results.length, matches: results.slice(0, 60) };
+});
+
 tool('ets2_status', 'Find the configured ETS2 installation, home, extractor and work directory.', {}, async () => ({
   game, home, work, extractor, gameInstalled: await exists(exe), extractorInstalled: await exists(extractor)
 }));
@@ -174,23 +194,39 @@ tool('list_map_files', 'List map headers and sector files saved by the editor in
   return { root, total: names.length, names: names.slice(offset, offset + 200) };
 });
 
-tool('read_editor_log', 'Read the tail of game.log.txt. Use the same editorHome as stage and launch (fast, absolute directory, or default).', {
-  editorHome: editorHomeSchema
-}, async ({ editorHome }) => {
-  const file = await fs.open(path.join(resolveEditorHome(editorHome, home, work), 'game.log.txt'), 'r');
-  try {
-    const { size, mtime } = await file.stat();
-    const start = Math.max(0, size - 48_000);
-    const bytes = Buffer.alloc(size - start);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
-    return { modified: mtime, lines: bytes.subarray(0, bytesRead).toString('utf8').split(/\r?\n/).slice(-160) };
-  } finally { await file.close(); }
+const logSchema = z.enum(['auto', 'editor', 'game']).default('auto');
+async function logPath(editorHome, log) {
+  const directory = resolveEditorHome(editorHome, home, work);
+  const editorLog = path.join(directory, 'editor.log.txt');
+  if (log === 'editor' || (log === 'auto' && await exists(editorLog))) return editorLog;
+  return path.join(directory, 'game.log.txt');
+}
+
+tool('read_editor_log', 'Read editor.log.txt, with game.log.txt as fallback. Filter across the entire selected log by UID and case-insensitive text.', {
+  editorHome: editorHomeSchema, log: logSchema, text: z.string().min(1).max(500).optional(),
+  uid: z.string().regex(/^(?:0x)?[a-f\d]{1,16}$/i).optional()
+}, async ({ editorHome, log, text, uid }) => {
+  const file = await logPath(editorHome, log);
+  const { mtime } = await fs.stat(file);
+  const lines = [];
+  let matches = 0;
+  const needle = text?.toLowerCase();
+  const uidPattern = uid ? new RegExp(`\\b(?:0x)?0*${uid.replace(/^0x/i, '').replace(/^0+(?=.)/, '')}\\b`, 'i') : null;
+  const stream = (await fs.open(file)).readLines();
+  for await (const line of stream) {
+    if (needle && !line.toLowerCase().includes(needle)) continue;
+    if (uidPattern && !uidPattern.test(line)) continue;
+    matches += 1;
+    lines.push(line);
+    if (lines.length > 160) lines.shift();
+  }
+  return { file, modified: mtime, matches, lines };
 });
 
 tool('editor_startup_timing', 'Read startup milestones and longest timestamp gaps from an ETS2 log. Gaps show elapsed time between messages, not CPU profiles.', {
-  editorHome: editorHomeSchema
-}, async ({ editorHome }) => {
-  const file = path.join(resolveEditorHome(editorHome, home, work), 'game.log.txt');
+  editorHome: editorHomeSchema, log: logSchema
+}, async ({ editorHome, log }) => {
+  const file = await logPath(editorHome, log);
   const handle = await fs.open(file, 'r');
   let bytes;
   try {
@@ -216,19 +252,24 @@ tool('editor_startup_timing', 'Read startup milestones and longest timestamp gap
   };
 });
 
-tool('launch_editor', 'Open ETS2 Map Editor. Use editorHome fast for a clean workspace and no Workshop, or an absolute existing isolated home for ProMods. Use the same home in stage_map_in_editor and read_editor_log.', {
-  map: segment.optional(), disableWorkshop: z.boolean().optional(), editorHome: editorHomeSchema
-}, async ({ map, disableWorkshop, editorHome }) => {
+tool('launch_editor', 'Open ETS2 Map Editor. Set map to europe for -edit europe. Set editorHome to fast or an isolated home whose mod folder contains only the packages needed. Use forceMods only in that isolated home.', {
+  map: segment.optional(), disableWorkshop: z.boolean().optional(), editorHome: editorHomeSchema,
+  forceMods: z.boolean().optional()
+}, async ({ map, disableWorkshop, editorHome, forceMods }) => {
   if (editor && editor.exitCode === null && editor.signalCode === null) throw new Error('An editor process is already open from this session.');
   const args = ['-edit'];
   if (map) args.push(map);
   const selectedHome = resolveEditorHome(editorHome, home, work);
+  if (forceMods && (!editorHome || selectedHome.toLowerCase() === path.resolve(home).toLowerCase())) {
+    throw new Error('Use forceMods only with a separate editor home.');
+  }
   if (editorHome) {
     if (editorHome === 'fast') await fs.mkdir(selectedHome, { recursive: true });
     else if (!(await fs.stat(selectedHome)).isDirectory()) throw new Error('Editor home must be a directory.');
     args.push('-homedir', path.dirname(selectedHome), '-nointro');
   }
   if (disableWorkshop ?? Boolean(editorHome)) args.push('-noworkshop');
+  if (forceMods) args.push('-force_mods');
   args.push('-unlimitedlog');
   editor = await start(exe, args, path.dirname(exe));
   return { pid: editor.pid, args, home: selectedHome, state: 'started', verifyWith: 'editor_startup_timing' };
@@ -244,5 +285,5 @@ tool('prepare_editor_script', 'Generate a command script for the ETS2 in-game co
   return { file, consoleCommand: 'exec /home/' + name };
 });
 
-registerMapTools(tool, { here, home, work });
+registerMapTools(tool, { here, home, work, game });
 await server.connect(new StdioServerTransport());

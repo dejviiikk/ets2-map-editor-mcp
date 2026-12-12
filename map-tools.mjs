@@ -22,19 +22,30 @@ export function resolveEditorHome(editorHome, home, work) {
 }
 
 const draftId = z.string().uuid();
+const archiveName = z.string().regex(/^[\w.-]+\.scs$/i);
+const pmdPath = z.string().regex(/^\/(?:[\w-]+\/)*[\w.-]+\.pmd$/i);
+const ppdPath = z.string().regex(/^\/(?:[\w-]+\/)*[\w.-]+\.ppd$/i);
+const modelSource = z.object({ archive: archiveName, modelPath: pmdPath });
 const sourceMap = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('editor'), name, editorHome: editorHomeSchema }),
   z.object({ kind: z.literal('draft'), id: draftId })
 ]);
 const placements = z.array(z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('model'), asset: token, position: point, variant: token,
-    look: token, yawDegrees: z.number().min(-360).max(360).default(0) }),
-  z.object({ kind: z.literal('road'), asset: token, points: z.array(point).min(2).max(30) }),
+    look: token, yawDegrees: z.number().min(-360).max(360).default(0), metadata: modelSource.optional() }),
+  z.object({ kind: z.literal('prefab'), asset: token, position: point, variant: token,
+    look: token, yawDegrees: z.number().min(-360).max(360).default(0),
+    metadata: modelSource, descriptor: ppdPath }),
+  z.object({ kind: z.literal('road'), asset: token, points: z.array(point).min(2).max(30),
+    attachTo: z.object({ uid: z.string().regex(/^[a-f\d]{1,16}$/i), node: z.number().int().min(0).max(255) }).optional() }),
   z.object({ kind: z.literal('terrain'), asset: token, points: z.tuple([point, point]),
     leftSize: z.number().min(0).max(1000), rightSize: z.number().min(0).max(1000) })
 ])).min(1).max(20).superRefine((items, ctx) => {
   items.forEach((item, index) => {
-    if (item.kind === 'model') return;
+    if (item.kind === 'model' || item.kind === 'prefab') return;
+    if (item.kind === 'road' && item.attachTo && item.points.length !== 2) {
+      ctx.addIssue({ code: 'custom', path: [index, 'points'], message: 'A road attached to a prefab takes exactly two points.' });
+    }
     if (item.points.some((p, i) => i > 0 && Math.hypot(p.x - item.points[i - 1].x, p.z - item.points[i - 1].z) < 1)) {
       ctx.addIssue({ code: 'custom', path: [index, 'points'], message: 'Keep consecutive nodes at least 1 m apart in X/Z.' });
     }
@@ -89,9 +100,16 @@ async function mapImage(items, { x, z, radius }) {
   return sharp(Buffer.from(svg)).png().toBuffer();
 }
 
-export function registerMapTools(tool, { here, home, work }) {
+export function registerMapTools(tool, { here, home, work, game }) {
   const worker = path.join(here, 'map-worker-bin', 'MapWorker.exe');
   const maps = path.join(work, 'map-drafts');
+  const sectorFile = /^(sec[+-]\d{4}[+-]\d{4})\.[a-z]+$/i;
+
+  tool('inspect_model', 'Read available variants, looks and bounding box size from a model PMD/PMG in a game HashFS archive.', {
+    archive: archiveName, modelPath: pmdPath
+  }, async ({ archive, modelPath }) => runWorker(worker, { inspect: {
+    archive: path.join(game, archive), assetPath: modelPath
+  } }));
 
   async function draft(id) {
     const directory = path.join(maps, id);
@@ -125,7 +143,7 @@ export function registerMapTools(tool, { here, home, work }) {
     source: sourceMap, view
   }, async ({ source, view }) => preview(await runWorker(worker, { source: await sourcePath(source), view }), view));
 
-  tool('place_map_items', 'Place static models, road chains and standalone terrain in a new editable map draft. For terrain, asset is the material token and leftSize/rightSize are meters from its axis. A source is read as a copy. Road chains are independent of existing roads.', {
+  tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Optional model metadata validates variants and looks. Prefabs require archive, PMD and PPD. Road chains are independent of existing roads. Returns on-disk sectors.', {
     source: sourceMap.optional(), view, placements
   }, async ({ source, view, placements }) => {
     const sourceFile = await sourcePath(source);
@@ -133,8 +151,13 @@ export function registerMapTools(tool, { here, home, work }) {
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
     const directory = path.join(maps, id);
     await fs.mkdir(directory, { recursive: true });
-    const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements });
-    const response = await preview(result, view, { draftId: id, mapName, directory });
+    const verifiedPlacements = placements.map(item => item.metadata ? {
+      ...item, modelPath: item.metadata.modelPath, archive: path.join(game, item.metadata.archive)
+    } : item);
+    const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements: verifiedPlacements });
+    const files = await fs.readdir(path.join(directory, mapName));
+    const writtenSectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();
+    const response = await preview(result, view, { draftId: id, mapName, directory, writtenSectors });
     await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
     await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName }), { flag: 'wx' });
     return response;
@@ -153,5 +176,48 @@ export function registerMapTools(tool, { here, home, work }) {
       await fs.cp(path.join(directory, part), path.join(target, part), { recursive: true, errorOnExist: true, force: false });
     }
     return { mapName, mapFile: path.join(target, mapName + '.mbd'), editorCommand: 'edit ' + mapName };
+  });
+
+  tool('export_map_sectors', 'Copy selected draft sec files into an existing or new map sector directory such as src/mod/map/europe. Reports overlap with optional extracted sector directories and refuses to overwrite output files. Set checkOnly to preview.', {
+    draftId, destination: z.string().refine(value => path.isAbsolute(value), 'Use an absolute directory.'),
+    sectors: z.array(z.string().regex(/^sec[+-]\d{4}[+-]\d{4}$/i)).min(1).max(100),
+    occupiedDirectories: z.array(z.string().refine(value => path.isAbsolute(value))).max(30).default([]),
+    checkOnly: z.boolean().default(false)
+  }, async ({ draftId, destination, sectors, occupiedDirectories, checkOnly }) => {
+    const { directory, mapName } = await draft(draftId);
+    const root = path.join(directory, mapName);
+    const wanted = new Set(sectors.map(s => s.toLowerCase()));
+    const sectorOf = file => sectorFile.exec(file)?.[1].toLowerCase();
+    const files = (await fs.readdir(root)).filter(file => wanted.has(sectorOf(file)));
+    const missing = [...wanted].filter(sector => !files.some(file => sectorOf(file) === sector));
+    if (missing.length) throw new Error('Sectors missing from draft: ' + missing.join(', '));
+    const overlaps = [];
+    for (const root of [destination, ...occupiedDirectories]) {
+      let existing;
+      try { existing = await fs.readdir(root); }
+      catch (error) {
+        if (root !== destination || error.code !== 'ENOENT') throw error;
+        continue;
+      }
+      const sectors = [...new Set(existing.map(sectorOf).filter(sector => wanted.has(sector)))];
+      if (sectors.length) overlaps.push({ directory: root, sectors });
+    }
+    if (checkOnly || overlaps.length) return { copied: false, files, overlaps };
+    await fs.mkdir(destination, { recursive: true });
+    for (const file of files) {
+      await fs.copyFile(path.join(root, file), path.join(destination, file), 1);
+    }
+    return { copied: true, files, overlaps };
+  });
+
+  tool('archive_map_draft', 'Move a completed draft out of the active drafts folder without deleting its files. Does not touch staged maps.', {
+    draftId
+  }, async ({ draftId }) => {
+    const { directory } = await draft(draftId);
+    const archive = path.join(work, 'archived-map-drafts');
+    await fs.mkdir(archive, { recursive: true });
+    const destination = path.join(archive, draftId);
+    await fs.rename(directory, destination);
+    return { draftId, destination };
   });
 }

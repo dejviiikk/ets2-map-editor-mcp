@@ -34,11 +34,13 @@ Start a new local session and check `/mcp`. Other MCP clients can launch `node` 
 
 - Start with `ets2_status`. Use `list_archives`, `extract_archive` and `extraction_status` to find and unpack game assets. Browse with `list_definition_directory` and read definitions with `read_definition`.
 - Use `preview_map_area` to inspect a saved map or draft. X increases to the right, Z down, and Y is elevation.
-- Use `place_map_items` to write a new draft. Supply an editor map or draft as the source, or omit it to start from an empty map. A terrain strip takes two points, a material token and its widths in meters on either side of the axis.
+- Use `search_model_definitions` to look up model tokens and PMD paths in an extracted definition archive. `inspect_model` reads variants and looks from a game HashFS archive. Pass the same archive name and PMD path as placement `metadata` to validate a model before saving.
+- Use `place_map_items` to write a new draft. Supply an editor map or draft as the source, or omit it to start from an empty map. A terrain strip takes two points, a material token and widths in meters. Prefab placement needs matching PMD, PMG and PPD assets in the selected archive.
 - Use `stage_map_in_editor` to copy a draft under a unique map name. Set `editorHome: "fast"` in both this tool and `launch_editor` for a separate, Workshop-free editor home. To test with local dependencies such as ProMods, supply the absolute path to an isolated ETS2 home or its parent instead.
-- Use the editor's **Map → Recompute map** before testing the result in-game. Check logs with `read_editor_log` or `editor_startup_timing`, passing the same editor home.
+- Use the editor's **Map → Recompute map** before testing in-game. Log tools prefer `editor.log.txt` and return the selected path. Use `log: "game"` to select the game log explicitly. `read_editor_log` can filter by UID and text.
+- Use `export_map_sectors` with selected names from `writtenSectors` to copy only sector files. Pass extracted sector directories as `occupiedDirectories` to check overlap before writing. This checks only directories you supply. `archive_map_draft` moves completed drafts out of the active folder.
 
-The PNG shows item positions and road segments schematically. Inspect model appearance and terrain in the official editor. Prefab nodes can be previewed. Placement currently covers static models, road chains and terrain strips. New road chains do not automatically attach to existing roads.
+The PNG shows item positions and road segments schematically. Inspect model appearance and terrain in the official editor. To connect a single road segment to a free prefab node in your source map, use `attachTo: { uid, node }` with the prefab UID and node index from the preview. Use that node's exact position as the first point. There is no automatic routing or terrain elevation sampling.
 
 ## License
 
