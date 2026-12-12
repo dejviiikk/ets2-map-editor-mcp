@@ -31,8 +31,8 @@ const sourceMap = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('draft'), id: draftId })
 ]);
 const placements = z.array(z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('model'), asset: token, position: point, variant: token,
-    look: token, yawDegrees: z.number().min(-360).max(360).default(0), metadata: modelSource.optional() }),
+  z.object({ kind: z.literal('model'), asset: token, position: point, variant: token.optional(),
+    look: token.optional(), yawDegrees: z.number().min(-360).max(360).default(0), metadata: modelSource.optional() }),
   z.object({ kind: z.literal('prefab'), asset: token, position: point, variant: token,
     look: token, yawDegrees: z.number().min(-360).max(360).default(0),
     metadata: modelSource, descriptor: ppdPath }),
@@ -100,7 +100,7 @@ async function mapImage(items, { x, z, radius }) {
   return sharp(Buffer.from(svg)).png().toBuffer();
 }
 
-export function registerMapTools(tool, { here, home, work, game }) {
+export function registerMapTools(tool, { here, home, work, game, resolveModel }) {
   const worker = path.join(here, 'map-worker-bin', 'MapWorker.exe');
   const maps = path.join(work, 'map-drafts');
   const sectorFile = /^(sec[+-]\d{4}[+-]\d{4})\.[a-z]+$/i;
@@ -143,17 +143,22 @@ export function registerMapTools(tool, { here, home, work, game }) {
     source: sourceMap, view
   }, async ({ source, view }) => preview(await runWorker(worker, { source: await sourcePath(source), view }), view));
 
-  tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Optional model metadata validates variants and looks. Prefabs require archive, PMD and PPD. Road chains are independent of existing roads. Returns on-disk sectors.', {
+  tool('place_map_items', 'Place models, prefabs, road chains and standalone terrain in a new draft. Models always validate variant and look against game assets. Omit variant or look to use the first available value. Omit metadata to resolve the model from an extracted def.scs. Prefabs require archive, PMD and PPD.', {
     source: sourceMap.optional(), view, placements
   }, async ({ source, view, placements }) => {
     const sourceFile = await sourcePath(source);
     const id = crypto.randomUUID();
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
     const directory = path.join(maps, id);
-    await fs.mkdir(directory, { recursive: true });
-    const verifiedPlacements = placements.map(item => item.metadata ? {
-      ...item, modelPath: item.metadata.modelPath, archive: path.join(game, item.metadata.archive)
-    } : item);
+    const models = new Map();
+    const verifiedPlacements = await Promise.all(placements.map(async item => {
+      if (item.metadata) return {
+        ...item, modelPath: item.metadata.modelPath, archive: path.join(game, item.metadata.archive)
+      };
+      if (item.kind !== 'model') return item;
+      if (!models.has(item.asset)) models.set(item.asset, resolveModel(item.asset));
+      return { ...item, ...await models.get(item.asset) };
+    }));
     const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements: verifiedPlacements });
     const files = await fs.readdir(path.join(directory, mapName));
     const writtenSectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();

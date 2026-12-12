@@ -93,23 +93,50 @@ function definitionRoot(extraction) {
   return path.join(work, 'extracted', extraction);
 }
 
-tool('search_model_definitions', 'Search model tokens, display names and PMD paths in an extracted def archive. Returns definitions to use for inspect_model.', {
-  extraction: extractionId, query: z.string().min(1).max(200)
-}, async ({ extraction, query }) => {
-  const world = path.join(definitionRoot(extraction), 'def', 'world');
+async function findModels(root, matches) {
+  const world = path.join(root, 'def', 'world');
   const results = [];
-  const needle = query.toLowerCase();
   for (const entry of await entries(world)) {
     if (!entry.isFile() || !/^model(?:\.[\w.-]+)?\.sii$/i.test(entry.name)) continue;
     const data = await fs.readFile(path.join(world, entry.name), 'utf8');
     for (const [, token, body] of data.matchAll(/\bmodel_def\s*:\s*model\.([\w]+)\s*\{([^{}]*)\}/g)) {
       const pmd = /\bmodel_desc\s*:\s*"([^"]+\.pmd)"/i.exec(body)?.[1];
       const name = /(?:^|\n)\s*name\s*:\s*"([^"]+)"/i.exec(body)?.[1];
-      if (pmd && [token, pmd, name].some(value => value?.toLowerCase().includes(needle))) {
+      if (pmd && matches({ token, pmd, name })) {
         results.push({ token, pmd, name, definition: 'def/world/' + entry.name });
       }
     }
   }
+  return results;
+}
+
+async function resolveModel(asset) {
+  const parent = path.join(work, 'extracted');
+  const extractions = (await entries(parent)).filter(entry => entry.isDirectory() && /^def\.scs-[\da-z]+$/i.test(entry.name));
+  const paths = new Set();
+  for (const entry of extractions) {
+    if (jobs.has(entry.name) && jobs.get(entry.name).state !== 'finished') continue;
+    for (const match of await findModels(path.join(parent, entry.name), model => model.token === asset)) paths.add(match.pmd);
+  }
+  if (paths.size !== 1) {
+    throw new Error(paths.size > 1
+      ? `Model ${asset} resolves to several PMD paths. Supply metadata for the intended asset.`
+      : `Cannot validate model ${asset}. Extract def.scs and wait for it to finish, or supply metadata with its archive and PMD path.`);
+  }
+  const modelPath = [...paths][0];
+  const filenames = (await entries(game)).filter(entry => entry.isFile() && /\.scs$/i.test(entry.name)).map(entry => entry.name);
+  const order = ['base_share.scs', 'base.scs', 'base_map.scs', 'base_vehicle.scs'];
+  const archives = [...order.filter(name => filenames.includes(name)), ...filenames.filter(name => /^dlc_/i.test(name))]
+    .map(name => path.join(game, name));
+  return { modelPath, archives };
+}
+
+tool('search_model_definitions', 'Search model tokens, display names and PMD paths in an extracted def archive. Returns definitions to use for inspect_model.', {
+  extraction: extractionId, query: z.string().min(1).max(200)
+}, async ({ extraction, query }) => {
+  const needle = query.toLowerCase();
+  const results = await findModels(definitionRoot(extraction), ({ token, pmd, name }) =>
+    [token, pmd, name].some(value => value?.toLowerCase().includes(needle)));
   return { total: results.length, matches: results.slice(0, 60) };
 });
 
@@ -285,5 +312,5 @@ tool('prepare_editor_script', 'Generate a command script for the ETS2 in-game co
   return { file, consoleCommand: 'exec /home/' + name };
 });
 
-registerMapTools(tool, { here, home, work, game });
+registerMapTools(tool, { here, home, work, game, resolveModel });
 await server.connect(new StdioServerTransport());

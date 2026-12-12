@@ -69,10 +69,15 @@ try
         }
         else
         {
-            if (placement.ModelPath is not null)
-                Validate(placement, ReadModel(placement.ModelPath, placement.Archive!));
+            var geometry = FindModel(placement);
+            var resolved = placement with
+            {
+                Variant = placement.Variant ?? geometry.Variants.FirstOrDefault()?.Name.ToString(),
+                Look = placement.Look ?? geometry.Looks.FirstOrDefault()?.Name.ToString()
+            };
+            Validate(resolved, geometry);
             var model = Model.Add(map, placement.Position!.Vector, placement.Asset,
-                placement.Variant!, placement.Look!);
+                resolved.Variant!, resolved.Look!);
             model.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY,
                 placement.YawDegrees * MathF.PI / 180);
             added.Add(model.Uid);
@@ -81,6 +86,7 @@ try
 
     if (request.Output is not null)
     {
+        Directory.CreateDirectory(request.Output);
         map.Save(request.Output, request.Name!, false);
         map = Map.Open(Path.Combine(request.Output, request.Name + ".mbd"));
         if (added.Any(uid => !map.MapItems.ContainsKey(uid)))
@@ -110,7 +116,13 @@ try
             Prefab prefab => prefab.Model.ToString(),
             _ => null
         };
-        items.Add(new(item.Uid.ToString("x16"), item.GetType().Name, asset, points, added.Contains(item.Uid)));
+        var (variant, look) = item switch
+        {
+            Model model => (model.Variant.ToString(), model.Look.ToString()),
+            Prefab prefab => (prefab.Variant.ToString(), prefab.Look.ToString()),
+            _ => ((string?)null, (string?)null)
+        };
+        items.Add(new(item.Uid.ToString("x16"), item.GetType().Name, asset, points, added.Contains(item.Uid), variant, look));
     }
     Console.WriteLine(JsonSerializer.Serialize(new
     {
@@ -130,6 +142,19 @@ static GameModel ReadModel(string assetPath, string archivePath)
     return GameModel.Open(assetPath, archive);
 }
 
+static GameModel FindModel(Placement placement)
+{
+    if (placement.ModelPath is null)
+        throw new InvalidDataException($"No PMD path resolved for model {placement.Asset}.");
+    if (placement.Archive is not null) return ReadModel(placement.ModelPath, placement.Archive);
+    foreach (var filename in placement.Archives ?? [])
+    {
+        using var archive = HashFsReader.Open(filename);
+        if (archive.FileExists(placement.ModelPath)) return GameModel.Open(placement.ModelPath, archive);
+    }
+    throw new FileNotFoundException($"Cannot find {placement.ModelPath} for model {placement.Asset} in installed game archives.");
+}
+
 static void Validate(Placement placement, GameModel model)
 {
     if (!model.Variants.Any(v => v.Name.ToString() == placement.Variant))
@@ -143,7 +168,7 @@ record Inspection(string AssetPath, string Archive);
 record View(float X, float Z, float Radius);
 record Placement(string Kind, string Asset, Point? Position, Point[]? Points, string? Variant, string? Look,
     float YawDegrees, float LeftSize, float RightSize, string? ModelPath, string? Archive, string? Descriptor,
-    Connection? AttachTo);
+    Connection? AttachTo, string[]? Archives);
 record Connection(string Uid, ushort Node);
 record Point(float X, float Y, float Z)
 {
@@ -151,4 +176,4 @@ record Point(float X, float Y, float Z)
     public Vector3 Vector => new(X, Y, Z);
     public static Point From(Vector3 v) => new(v.X, v.Y, v.Z);
 }
-record Item(string Uid, string Type, string? Asset, Point[] Points, bool Added);
+record Item(string Uid, string Type, string? Asset, Point[] Points, bool Added, string? Variant, string? Look);
