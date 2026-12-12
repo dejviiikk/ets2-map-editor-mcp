@@ -1,0 +1,248 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { editorHomeSchema, registerMapTools, resolveEditorHome } from './map-tools.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const game = path.resolve(process.env.ETS2_GAME ?? path.join(
+  process.env['ProgramFiles(x86)'] ?? 'C:/Program Files (x86)',
+  'Steam', 'steamapps', 'common', 'Euro Truck Simulator 2'
+));
+const home = path.resolve(process.env.ETS2_HOME ?? path.join(os.homedir(), 'Documents', 'Euro Truck Simulator 2'));
+const work = path.resolve(process.env.ETS2_WORK ?? path.join(here, 'data'));
+const extractor = process.env.ETS2_EXTRACTOR ?? path.join(here, 'scs_extractor.exe');
+const exe = path.join(game, 'bin', 'win_x64', 'eurotrucks2.exe');
+const server = new McpServer({ name: 'ets2-map-tools', version: '1.0.0' }, {
+  instructions: 'ETS2 map modding workflow. Find asset IDs in definitions. Use preview_map_area to see saved map positions. Use place_map_items to add models and road chains in a new draft based on a saved map, then inspect the returned image and stage the draft for the official editor. The preview is schematic. Editor scripts are files for the mapper to run in the game console.'
+});
+
+function tool(name, description, inputSchema, handler) {
+  server.registerTool(name, { description, inputSchema }, async input => {
+    try {
+      const result = await handler(input);
+      if (result?.png) return { content: [
+        { type: 'text', text: JSON.stringify(result.value, null, 2) },
+        { type: 'image', data: result.png.toString('base64'), mimeType: 'image/png' }
+      ] };
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: 'text', text: error.message }] };
+    }
+  });
+}
+
+async function exists(file) {
+  return fs.access(file).then(() => true, () => false);
+}
+
+async function entries(dir) {
+  try { return await fs.readdir(dir, { withFileTypes: true }); }
+  catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+const segment = z.string().regex(/^[a-zA-Z0-9_-]+$/).max(64);
+const extractionId = z.string().regex(/^[\w.-]+\.scs-[a-zA-Z0-9]+$/i);
+const jobs = new Map();
+let editor;
+
+async function start(program, args, cwd, output = 'ignore') {
+  const child = spawn(program, args, { cwd, windowsHide: program !== exe, stdio: ['ignore', output, output] });
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.on('error', reject);
+  });
+  child.unref();
+  return child;
+}
+
+async function relativePath(root, relative, allowNew = false) {
+  const parts = relative.split('/');
+  if (!parts.every(part => /^[\w.-]+$/.test(part) && !['.', '..'].includes(part) && !part.endsWith('.'))) {
+    throw new Error('Use a relative path with forward slashes.');
+  }
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    try {
+      if ((await fs.lstat(current)).isSymbolicLink()) throw new Error('Symbolic links are unsupported.');
+    } catch (error) {
+      if (!allowNew || error.code !== 'ENOENT') throw error;
+    }
+  }
+  return current;
+}
+
+function textFile(root, relative, allowNew = false) {
+  if (!/\.(sii|sui|txt|mat|cfg)$/i.test(relative)) throw new Error('Expected a supported text extension.');
+  return relativePath(root, relative, allowNew);
+}
+
+function definitionRoot(extraction) {
+  if (!extraction) return path.join(work, 'mod-draft');
+  if (jobs.has(extraction) && jobs.get(extraction).state !== 'finished') {
+    throw new Error('Wait for a successful extraction before reading.');
+  }
+  return path.join(work, 'extracted', extraction);
+}
+
+tool('ets2_status', 'Find the configured ETS2 installation, home, extractor and work directory.', {}, async () => ({
+  game, home, work, extractor, gameInstalled: await exists(exe), extractorInstalled: await exists(extractor)
+}));
+
+tool('list_archives', 'List game SCS archives including base, definitions and installed DLC.', {}, async () =>
+  (await entries(game)).filter(entry => entry.isFile() && /\.scs$/i.test(entry.name)).map(entry => entry.name));
+
+tool('extract_archive', 'Start the official SCS Extractor on a game archive. Poll extraction_status before using extracted files.', {
+  archive: z.string().regex(/^[\w.-]+\.scs$/i)
+}, async ({ archive }) => {
+  const source = path.join(game, archive);
+  if (!(await exists(source))) throw new Error('Game archive missing.');
+  const parent = path.join(work, 'extracted');
+  await fs.mkdir(parent, { recursive: true });
+  const output = await fs.mkdtemp(path.join(parent, archive + '-'));
+  const log = output + '.log';
+  const stream = await fs.open(log, 'wx');
+  let child;
+  try { child = await start(extractor, [source, output], output, stream.fd); }
+  finally { await stream.close(); }
+  const job = { output, log, state: 'running' };
+  jobs.set(path.basename(output), job);
+  const finish = (code, signal) => {
+    Object.assign(job, { state: code === 0 ? 'finished' : 'failed', code, signal });
+  };
+  if (child.exitCode !== null || child.signalCode !== null) finish(child.exitCode, child.signalCode);
+  else child.once('exit', finish);
+  return { jobId: path.basename(output), ...job };
+});
+
+tool('extraction_status', 'Check the outcome and output directory of an extraction in this session.', {
+  jobId: z.string()
+}, async ({ jobId }) => {
+  if (!jobs.has(jobId)) throw new Error('Unknown extraction job in this session.');
+  return jobs.get(jobId);
+});
+
+tool('list_definition_directory', 'Browse the root or one subdirectory of the mod draft or an extracted archive to find definitions and assets.', {
+  directory: z.string().optional(), extraction: extractionId.optional(),
+  offset: z.number().int().min(0).optional()
+}, async ({ directory, extraction, offset = 0 }) => {
+  const root = definitionRoot(extraction);
+  const dir = directory ? await relativePath(root, directory) : root;
+  const names = (await entries(dir)).map(entry => entry.name + (entry.isDirectory() ? '/' : '')).sort();
+  return { directory: directory ?? '/', total: names.length, names: names.slice(offset, offset + 200) };
+});
+
+tool('read_definition', 'Read a UTF-8 SCS definition from the mod draft or an extracted archive. Paths are relative to that root.', {
+  file: z.string(), extraction: extractionId.optional()
+}, async ({ file, extraction }) => {
+  const full = await textFile(definitionRoot(extraction), file);
+  if ((await fs.stat(full)).size > 200_000) throw new Error('Definition exceeds 200 KB.');
+  return { file, text: new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(full)) };
+});
+
+tool('write_definition', 'Create one new UTF-8 definition in the mod draft. Existing files are protected from overwrite.', {
+  file: z.string(), text: z.string().max(100_000)
+}, async ({ file, text }) => {
+  const full = await textFile(path.join(work, 'mod-draft'), file, true);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, text, { flag: 'wx' });
+  return { file: full };
+});
+
+tool('list_map_files', 'List map headers and sector files saved by the editor in mod/user_map. Optionally select a map folder and page through results.', {
+  map: segment.optional(), offset: z.number().int().min(0).optional()
+}, async ({ map, offset = 0 }) => {
+  const root = path.join(home, 'mod', 'user_map');
+  const roots = [path.join(root, 'map'), root];
+  const names = [];
+  for (const candidate of roots) {
+    const dir = map ? path.join(candidate, map) : candidate;
+    for (const entry of await entries(dir)) {
+      if (candidate === root && entry.name === 'map' && !map) continue;
+      names.push(path.relative(root, path.join(dir, entry.name)));
+    }
+  }
+  names.sort();
+  return { root, total: names.length, names: names.slice(offset, offset + 200) };
+});
+
+tool('read_editor_log', 'Read the tail of game.log.txt. Use the same editorHome as stage and launch (fast, absolute directory, or default).', {
+  editorHome: editorHomeSchema
+}, async ({ editorHome }) => {
+  const file = await fs.open(path.join(resolveEditorHome(editorHome, home, work), 'game.log.txt'), 'r');
+  try {
+    const { size, mtime } = await file.stat();
+    const start = Math.max(0, size - 48_000);
+    const bytes = Buffer.alloc(size - start);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+    return { modified: mtime, lines: bytes.subarray(0, bytesRead).toString('utf8').split(/\r?\n/).slice(-160) };
+  } finally { await file.close(); }
+});
+
+tool('editor_startup_timing', 'Read startup milestones and longest timestamp gaps from an ETS2 log. Gaps show elapsed time between messages, not CPU profiles.', {
+  editorHome: editorHomeSchema
+}, async ({ editorHome }) => {
+  const file = path.join(resolveEditorHome(editorHome, home, work), 'game.log.txt');
+  const handle = await fs.open(file, 'r');
+  let bytes;
+  try {
+    bytes = Buffer.alloc(2_000_000);
+    const { bytesRead } = await handle.read(bytes);
+    bytes = bytes.subarray(0, bytesRead);
+  } finally { await handle.close(); }
+  const events = [];
+  for (const line of bytes.toString('utf8').split(/\r?\n/)) {
+    const match = /^(\d+):(\d+):(\d+\.\d+)\s+: (.*)$/.exec(line);
+    if (!match) continue;
+    const [, hours, minutes, seconds, message] = match;
+    events.push({ seconds: +hours * 3600 + +minutes * 60 + +seconds, message });
+  }
+  const gaps = events.slice(1).map((after, index) => {
+    const before = events[index];
+    return { seconds: +(after.seconds - before.seconds).toFixed(3), before, after };
+  });
+  return {
+    file,
+    milestones: events.filter(event => /selected rendering device|active \d+ mods|map load|map editor|\[sector\]/i.test(event.message)).slice(0, 25),
+    longestGaps: gaps.filter(gap => gap.seconds >= 1).sort((a, b) => b.seconds - a.seconds).slice(0, 8)
+  };
+});
+
+tool('launch_editor', 'Open ETS2 Map Editor. Use editorHome fast for a clean workspace and no Workshop, or an absolute existing isolated home for ProMods. Use the same home in stage_map_in_editor and read_editor_log.', {
+  map: segment.optional(), disableWorkshop: z.boolean().optional(), editorHome: editorHomeSchema
+}, async ({ map, disableWorkshop, editorHome }) => {
+  if (editor && editor.exitCode === null && editor.signalCode === null) throw new Error('An editor process is already open from this session.');
+  const args = ['-edit'];
+  if (map) args.push(map);
+  const selectedHome = resolveEditorHome(editorHome, home, work);
+  if (editorHome) {
+    if (editorHome === 'fast') await fs.mkdir(selectedHome, { recursive: true });
+    else if (!(await fs.stat(selectedHome)).isDirectory()) throw new Error('Editor home must be a directory.');
+    args.push('-homedir', path.dirname(selectedHome), '-nointro');
+  }
+  if (disableWorkshop ?? Boolean(editorHome)) args.push('-noworkshop');
+  args.push('-unlimitedlog');
+  editor = await start(exe, args, path.dirname(exe));
+  return { pid: editor.pid, args, home: selectedHome, state: 'started', verifyWith: 'editor_startup_timing' };
+});
+
+tool('prepare_editor_script', 'Generate a command script for the ETS2 in-game console. The mapper must run the returned exec command. Build checks map items; save writes the current map; text exports debug data.', {
+  commands: z.array(z.enum(['edit_build', 'edit_save', 'edit_save_text'])).min(1).max(3),
+  editorHome: editorHomeSchema
+}, async ({ commands, editorHome }) => {
+  const name = `mcp-editor-${crypto.randomUUID()}.txt`;
+  const file = path.join(resolveEditorHome(editorHome, home, work), name);
+  await fs.writeFile(file, commands.join('\r\n') + '\r\n', { flag: 'wx' });
+  return { file, consoleCommand: 'exec /home/' + name };
+});
+
+registerMapTools(tool, { here, home, work });
+await server.connect(new StdioServerTransport());

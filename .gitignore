@@ -1,0 +1,10 @@
+/node_modules/
+/map-worker-bin/
+/data/
+**/bin/
+**/obj/
+*.exe
+*.scs
+*.log
+.mcp.json
+.env

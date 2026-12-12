@@ -1,0 +1,1 @@
+{"name":"ets2-mcp","version":"1.0.0","private":true,"type":"module","dependencies":{"@modelcontextprotocol/sdk":"1.32.2","sharp":"0.35.6","zod":"4.6.7"}}

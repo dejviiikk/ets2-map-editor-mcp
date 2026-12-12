@@ -1,0 +1,157 @@
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import sharp from 'sharp';
+import { z } from 'zod';
+
+const coordinate = z.number().min(-8_000_000).max(8_000_000);
+const point = z.object({ x: coordinate, y: coordinate, z: coordinate });
+const view = z.object({ x: coordinate, z: coordinate, radius: z.number().min(5).max(50_000) });
+const token = z.string().regex(/^[a-z0-9_]{1,12}$/);
+const name = z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/);
+export const editorHomeSchema = z.union([z.literal('fast'), z.string().refine(value =>
+  path.isAbsolute(value) && !value.startsWith('\\\\'), 'Use fast or a local absolute directory path.')]).optional();
+
+const gameHomeFolder = 'Euro Truck Simulator 2';
+
+export function resolveEditorHome(editorHome, home, work) {
+  if (!editorHome) return home;
+  const root = editorHome === 'fast' ? path.join(work, 'editor-fast') : path.resolve(editorHome);
+  return path.basename(root).toLowerCase() === gameHomeFolder.toLowerCase()
+    ? root : path.join(root, gameHomeFolder);
+}
+
+const draftId = z.string().uuid();
+const sourceMap = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('editor'), name, editorHome: editorHomeSchema }),
+  z.object({ kind: z.literal('draft'), id: draftId })
+]);
+const placements = z.array(z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('model'), asset: token, position: point, variant: token,
+    look: token, yawDegrees: z.number().min(-360).max(360).default(0) }),
+  z.object({ kind: z.literal('road'), asset: token, points: z.array(point).min(2).max(30) }),
+  z.object({ kind: z.literal('terrain'), asset: token, points: z.tuple([point, point]),
+    leftSize: z.number().min(0).max(1000), rightSize: z.number().min(0).max(1000) })
+])).min(1).max(20).superRefine((items, ctx) => {
+  items.forEach((item, index) => {
+    if (item.kind === 'model') return;
+    if (item.points.some((p, i) => i > 0 && Math.hypot(p.x - item.points[i - 1].x, p.z - item.points[i - 1].z) < 1)) {
+      ctx.addIssue({ code: 'custom', path: [index, 'points'], message: 'Keep consecutive nodes at least 1 m apart in X/Z.' });
+    }
+    if (item.kind === 'terrain' && item.leftSize + item.rightSize < 1) {
+      ctx.addIssue({ code: 'custom', path: [index], message: 'Terrain must be at least 1 m wide.' });
+    }
+  });
+});
+
+function runWorker(exe, request) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, [], { windowsHide: true, signal: AbortSignal.timeout(90_000) });
+    let output = '';
+    let errors = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+    child.stdin.on('error', reject);
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code !== 0) return reject(new Error(errors.trim() || `Map worker exited with code ${code}.`));
+      try { resolve(JSON.parse(output)); }
+      catch { reject(new Error('Map worker returned invalid JSON.')); }
+    });
+    child.stdin.end(JSON.stringify(request) + '\n');
+  });
+}
+
+async function mapImage(items, { x, z, radius }) {
+  const size = 800;
+  const px = p => ((p.x - x + radius) * size / (radius * 2)).toFixed(2);
+  const py = p => ((p.z - z + radius) * size / (radius * 2)).toFixed(2);
+  const draw = item => {
+    const color = item.added ? '#fbbf24' : { Road: '#8bb2c6', Terrain: '#bc9a73', Model: '#71d5ae', Prefab: '#c4a4fd' }[item.type];
+    if (item.type === 'Road' || item.type === 'Terrain') {
+      const points = item.points.map(p => `${px(p)},${py(p)}`).join(' ');
+      return `<polyline points="${points}" fill="none" stroke="${color}" stroke-width="${item.type === 'Terrain' ? 8 : 3}" ${item.type === 'Terrain' ? 'stroke-dasharray="6 4"' : ''}/>`;
+    }
+    return item.points.map(p =>
+      `<circle cx="${px(p)}" cy="${py(p)}" r="${item.added ? 5 : 3}" fill="${color}"/>`
+    ).join('');
+  };
+  const shapes = [...items].reverse().map(draw).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="850">
+    <path d="M0 0h800v850H0z" fill="#121d28"/>
+    <svg width="800" height="800" overflow="hidden">
+      <path d="M0 200h800M0 400h800M0 600h800M200 0v800M400 0v800M600 0v800" stroke="#324758"/>
+      ${shapes}
+    </svg>
+    <text x="16" y="819" fill="white" font-family="Arial" font-size="14">X ${x-radius} to ${x+radius}, Z ${z-radius} to ${z+radius} · +X right, +Z down</text>
+    <text x="16" y="839" fill="white" font-family="Arial" font-size="14">Gold: added · Blue: roads · Dashed: terrain axis · Green: models · Purple: prefab nodes</text>
+  </svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+export function registerMapTools(tool, { here, home, work }) {
+  const worker = path.join(here, 'map-worker-bin', 'MapWorker.exe');
+  const maps = path.join(work, 'map-drafts');
+
+  async function draft(id) {
+    const directory = path.join(maps, id);
+    const meta = JSON.parse(await fs.readFile(path.join(directory, 'map.json'), 'utf8'));
+    return { directory, ...meta };
+  }
+
+  async function sourcePath(source) {
+    if (!source) return null;
+    if (source.kind === 'draft') {
+      const { directory, mapName } = await draft(source.id);
+      return path.join(directory, mapName + '.mbd');
+    }
+    const root = path.join(resolveEditorHome(source.editorHome, home, work), 'mod', 'user_map');
+    for (const dir of [path.join(root, 'map'), root]) {
+      const file = path.join(dir, source.name + '.mbd');
+      if (await fs.access(file).then(() => true, () => false)) return file;
+    }
+    throw new Error('Saved editor map not found under mod/user_map/map or mod/user_map.');
+  }
+
+  async function preview(result, area, details = {}) {
+    return {
+      value: { ...details, view: area, visibleItems: result.count, drawnItems: result.items.length,
+        addedUids: result.added, itemSample: result.items.slice(0, 60) },
+      png: await mapImage(result.items, area)
+    };
+  }
+
+  tool('preview_map_area', 'See an actual saved map as a top-down PNG and read nearby item coordinates in ETS2 world units. X grows right, Z down, Y is elevation. Road segments are drawn between their nodes.', {
+    source: sourceMap, view
+  }, async ({ source, view }) => preview(await runWorker(worker, { source: await sourcePath(source), view }), view));
+
+  tool('place_map_items', 'Place static models, road chains and standalone terrain in a new editable map draft. For terrain, asset is the material token and leftSize/rightSize are meters from its axis. A source is read as a copy. Road chains are independent of existing roads.', {
+    source: sourceMap.optional(), view, placements
+  }, async ({ source, view, placements }) => {
+    const sourceFile = await sourcePath(source);
+    const id = crypto.randomUUID();
+    const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
+    const directory = path.join(maps, id);
+    await fs.mkdir(directory, { recursive: true });
+    const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements });
+    const response = await preview(result, view, { draftId: id, mapName, directory });
+    await fs.writeFile(path.join(directory, 'preview.png'), response.png, { flag: 'wx' });
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName }), { flag: 'wx' });
+    return response;
+  });
+
+  tool('stage_map_in_editor', 'Copy a completed draft to the ETS2 user_map/map directory under its unique name for opening in the official editor. Run Recompute map there before using it in game.', {
+    draftId, editorHome: editorHomeSchema
+  }, async ({ draftId, editorHome }) => {
+    const { directory, mapName } = await draft(draftId);
+    const target = path.join(resolveEditorHome(editorHome, home, work), 'mod', 'user_map', 'map');
+    await fs.mkdir(target, { recursive: true });
+    const parts = (await fs.readdir(directory)).filter(entry => entry === mapName || entry.startsWith(mapName + '.'));
+    if (await Promise.all(parts.map(part => fs.access(path.join(target, part)).then(() => true, () => false)))
+      .then(found => found.some(Boolean))) throw new Error('This draft name already exists in the editor directory.');
+    for (const part of parts.sort((a, b) => Number(a.endsWith('.mbd')) - Number(b.endsWith('.mbd')))) {
+      await fs.cp(path.join(directory, part), path.join(target, part), { recursive: true, errorOnExist: true, force: false });
+    }
+    return { mapName, mapFile: path.join(target, mapName + '.mbd'), editorCommand: 'edit ' + mapName };
+  });
+}
