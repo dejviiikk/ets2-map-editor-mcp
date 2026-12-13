@@ -1,1 +1,1 @@
-{"name":"ets2-mcp","version":"1.2.1","private":true,"type":"module","scripts":{"test":"node --test"},"dependencies":{"@modelcontextprotocol/sdk":"1.32.2","geotiff":"3.0.5","saxes":"6.0.0","sharp":"0.35.6","zod":"4.6.7"}}
+{"name":"ets2-mcp","version":"1.2.2","private":true,"type":"module","scripts":{"test":"node --test"},"dependencies":{"@modelcontextprotocol/sdk":"1.32.2","geotiff":"3.0.5","saxes":"6.0.0","sharp":"0.35.6","zod":"4.6.7"}}

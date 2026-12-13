@@ -1,5 +1,8 @@
+import sync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
@@ -82,12 +85,17 @@ async function prepare(job, draft, inspect, work, extraction) {
   }
   await fs.copyFile(source+'.mbd',job.root+'.mbd',1);
   const result = await inspect(job.root+'.mbd');
+  job.terrainRepairs=result.fixes??0;
+  if(job.terrainRepairs) for(const file of Object.keys(job.before))
+    job.before[file]=hash(await fs.readFile(path.join(job.root,file)));
+  job.context=job.loaded.filter(s=>!job.sectors.includes(s));
+  job.profiles=result.profiles??[];
   job.roads = result.roads;
   await validateRoads(work, job.roads, extraction);
 }
 
 // The first save is an autosave before the rebuild. Never publish it.
-export function editorProgress(activity) {
+export function editorProgress(activity, job) {
   const editorMs = {};
   const time = stamp => stamp.split(':').reduce((n,v) => n*60+Number(v),0)*1000;
   let phase = 'loading', start, saved = false, success = false;
@@ -111,7 +119,17 @@ export function editorProgress(activity) {
         success = saved = false;
       }
       if (/Excessive sector boundary|Item outside sector boundary/.test(event))
-        throw new Error('Invalid boundary after recompute: ' + event);
+      {
+        const sector=event.match(/sec[+-]\d{4}[+-]\d{4}/)?.[0];
+        const terrain=job?.profiles?.find(t=>event.toLowerCase().includes(t.uid));
+        const outside=terrain && job.sectors.every(s=>{
+          const [x,z]=coords(s),{from:a,to:b}=terrain;
+          return Math.max(a.x,b.x)+terrain.width<x*4000 || Math.min(a.x,b.x)-terrain.width>(x+1)*4000 ||
+            Math.max(a.z,b.z)+terrain.width<z*4000 || Math.min(a.z,b.z)-terrain.width>(z+1)*4000;
+        });
+        if(job?.context?.includes(sector)||outside) (job.contextWarnings??=[]).push(event);
+        else throw new Error('Invalid boundary after recompute: ' + event);
+      }
       if (/Map successfull?y saved/.test(event)) success = true;
       const duration = /Map save (\d+)ms/.exec(event);
       if (success && duration) {
@@ -148,42 +166,76 @@ export async function exportSaved(job) {
     if (hash(await fs.readFile(path.join(job.root,file))) !== digest) throw new Error('Save changed during export.');
   }
   const output = path.join(job.workspace,'export');
-  await fs.rename(temp,output);
+  if(job.cancelled) return;
+  sync.renameSync(temp,output);
   job.output = output;
 }
 
 export function registerFast(tool, { work, draft, inspect, launchEditor }) {
   const jobs = new Map();
+  const tasklist = promisify(execFile);
+  async function editorAlive() {
+    if (process.platform !== 'win32') return true;
+    const { stdout } = await tasklist('tasklist', ['/FI', 'IMAGENAME eq eurotrucks2.exe', '/FO', 'CSV', '/NH']);
+    return stdout.toLowerCase().includes('eurotrucks2.exe');
+  }
+  function persist(job) {
+    sync.mkdirSync(job.workspace,{recursive:true});
+    const file=path.join(job.workspace,'job.json');
+    sync.writeFileSync(file+'.tmp',JSON.stringify(job));
+    sync.renameSync(file+'.tmp',file);
+  }
+  function restore(jobId) {
+    if(jobs.has(jobId)) return jobs.get(jobId);
+    const workspace=path.join(work,'recompute',jobId);
+    const job=JSON.parse(sync.readFileSync(path.join(workspace,'job.json'),'utf8'));
+    const mapName='fast_'+jobId.replaceAll('-','').slice(0,16);
+    const home=path.join(workspace,'Euro Truck Simulator 2');
+    if(job.jobId!==jobId||job.mapName!==mapName||job.workspace!==workspace||job.home!==home||
+        job.root!==path.join(home,'mod','user_map','map',mapName)||!job.sectors.every(s=>id.test(s)))
+      throw new Error('Invalid job state.');
+    jobs.set(jobId,job);
+    return job;
+  }
   function status({jobId}) {
-    const job = jobs.get(jobId);
+    const job = restore(jobId);
     if (!job) throw new Error('Unknown job in this server session.');
     const { before, since, started, ended, ...info } = job;
     const now = ended ?? Date.now();
     return { ...info, elapsedMs: now-started, phaseMs: now-since };
   }
   function phase(job,next) {
+    if(job.ended) return;
     const now = Date.now();
     job.timingsMs[job.phase] = now-job.since;
     job.since = now;
     job.phase = next;
-    if (['failed','exported'].includes(next)) job.ended = now;
+    if (['failed','exported','cancelled'].includes(next)) job.ended = now;
+    void persist(job);
   }
-  async function run(job, extraction) {
+  async function run(job, extraction, resume=false) {
     try {
+      if(!resume){
       await prepare(job,draft,inspect,work,extraction);
+      if(job.ended) return;
       phase(job,'launch');
       job.launch = await launchEditor({editorHome:job.workspace,map:job.mapName,disableWorkshop:true});
       phase(job,'loading');
-      while (Date.now()-job.started < 3600000) {
+      }
+      while (Date.now()-job.started < (job.timeoutMs ?? 3600000)) {
+        if (job.cancelled) return;
         await new Promise(resolve => setTimeout(resolve,1000));
+        if(job.ended) return;
         const log = await fs.readFile(path.join(job.home,'editor.log.txt'),'utf8')
           .catch(e => { if (e.code === 'ENOENT') return ''; throw e; });
+        if(job.ended) return;
         const maps = [...log.matchAll(/Map '\/map\/([^']+)\.mbd' loading started/gi)];
         if (maps.length > 1 || maps.some(m => m[1] !== job.mapName)) throw new Error('Unexpected editor map. Export blocked.');
-        const error = log.match(/^.*<ERROR>.*(?:road_mat|road_look|road material|road look|\/material\/road\/).*$/im);
+        const error = log.match(/^.*<ERROR>.*(?:unsupported effects|terrain_mat|road_mat|road_look|road material|road look|\/material\/road\/).*$/im);
         if (error) throw new Error(error[0]);
         const activity = maps.length ? log.slice(maps.at(-1).index) : '';
-        const progress = editorProgress(activity);
+        job.contextWarnings=[];
+        const progress = editorProgress(activity,job);
         job.editorMs = progress.editorMs;
         if (progress.phase !== job.phase) phase(job,progress.phase);
         if (progress.saved) {
@@ -192,16 +244,18 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
           phase(job,'exported');
           return;
         }
+        if (Date.now()-job.started>15000 && !(await editorAlive())) throw new Error('Editor process exited.');
         if (/Game shutdown|quit requested|Process manager shutdown/i.test(log)) throw new Error('Editor closed before export.');
       }
-      throw new Error('Editor timeout after 60 minutes.');
-    } catch (e) { job.error = e.message; phase(job,'failed'); }
+      throw new Error('Editor timeout.');
+    } catch (e) { if (!job.cancelled) { job.error = e.message; phase(job,'failed'); } }
   }
 
   tool('start_fast_recompute','Launch only selected draft sectors and adjacent context. Run Map > Recompute map then Save Map in ETS2. Automatic export after save.',{
     draftId:z.string().uuid(), sectors:z.array(z.string().regex(id)).min(1).max(4),
-    extraction:z.string().regex(/^def\.scs-[\w-]+$/).optional()
-  }, async ({draftId,sectors,extraction}) => {
+    extraction:z.string().regex(/^def\.scs-[\w-]+$/).optional(),
+    timeoutMs:z.number().int().min(30000).max(7200000).default(3600000)
+  }, async ({draftId,sectors,extraction,timeoutMs}) => {
     if ([...jobs.values()].some(j => !j.ended)) throw new Error('A recompute is already active.');
     const jobId = randomUUID();
     const workspace = path.join(work,'recompute',jobId);
@@ -210,11 +264,32 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
     const root = path.join(home,'mod','user_map','map',mapName);
     const started = Date.now();
     const job = { jobId, draftId, workspace, home, mapName, root, sectors:[...new Set(sectors)],
-      started, since:started, phase:'prepare', timingsMs:{}, before:{},
+      started, since:started, timeoutMs, phase:'prepare', timingsMs:{}, before:{},
       instructions:'Verify the fast_ map, run Map > Recompute map, then Save Map. Keep MCP connected.' };
     jobs.set(jobId,job);
-    void run(job,extraction);
+    await persist(job);
+    monitor(job,extraction,false);
     return status(job);
   });
   tool('fast_recompute_status','Read current phase, timing, validation, errors and export directory.',{jobId:z.string().uuid()},status);
+  const monitoring=new Set();
+  function monitor(job,extraction,resume){
+    monitoring.add(job.jobId);
+    void run(job,extraction,resume).finally(()=>monitoring.delete(job.jobId));
+  }
+  tool('resume_fast_recompute','Resume monitoring a saved editor session without launching again.',{jobId:z.string().uuid()},async ({jobId})=>{
+    if([...jobs.values()].some(j=>j.jobId!==jobId&&!j.ended)) throw new Error('Another job active.');
+    const job=restore(jobId);
+    if(!job.ended&&!monitoring.has(jobId)){
+      if(['prepare','export'].includes(job.phase)) throw new Error('Interrupted file operation. Cancel and start a fresh copy.');
+      monitor(job,null,true);
+    }
+    return status(job);
+  });
+  tool('cancel_fast_recompute','Cancel monitoring and release the active job lock.',{jobId:z.string().uuid()},async ({jobId}) => {
+    const job=restore(jobId);
+    if (!job) throw new Error('Unknown job.');
+    if (!job.ended) {job.cancelled=true;phase(job,'cancelled');await persist(job);}
+    return status({jobId});
+  });
 }

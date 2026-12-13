@@ -77,4 +77,26 @@ test('isolated draft includes diagonal context, exports target only and blocks e
   assert.equal((await fs.readdir(j.output)).length,5);
   assert.equal(await fs.readFile(path.join(j.output,target+'.layer'),'utf8'),'new');
   assert.deepEqual(await fs.readFile(path.join(src,target+'.desc')),desc);
+  const restarted={};
+  registerFast((n,d,s,h)=>restarted[n]=h,{work});
+  assert.equal(restarted.fast_recompute_status(j).phase,'exported');
+  const next=await tools.start_fast_recompute({draftId:'test',sectors:[target]});
+  assert.equal((await tools.cancel_fast_recompute(next)).phase,'cancelled');
+  assert.equal(restarted.fast_recompute_status(next).phase,'cancelled');
+  assert.match((await run('europe')).error,/Standalone/);
+});
+import {roadChains} from '../geo-tools.mjs';
+test('2a Circular joins split ways without losing junctions',()=>{
+  const way=(x,y)=>({points:[x,y].map(x=>({x,y:0,z:0})),asset:'look1'});
+  const g=roadChains([way(0,8),way(8,9.04),way(9.04,18),way(18,19.23),way(19.23,30)]);
+  assert.equal(g.chains.length,1);
+  assert.equal(g.warnings.length,2);
+  assert.deepEqual(g.chains[0].points.map(p=>p.x),[0,8,18,30]);
+  assert.equal(roadChains([way(0,8),way(8,12),way(8,25)]).chains.length,3);
+});
+test('context warnings are scoped to the logged sector',()=>{
+  const j={context:['sec-0043+0011'],sectors:['sec-0042+0012']};
+  const line='00:01:45.000 : Excessive sector boundary detected! ';
+  assert.equal(editorProgress(load+rebuild+line+'sec-0043+0011.desc',j).phase,'waitingForSave');
+  assert.throws(()=>editorProgress(load+rebuild+line+'sec-0042+0012.desc',j));
 });

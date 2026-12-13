@@ -21,6 +21,11 @@ try
         return;
     }
     var map = request.Source is null ? new Map() : Map.Open(request.Source);
+    if (request.PlayerStart is { } start)
+    {
+        map.StartPosition = start.Position.Vector;
+        map.StartRotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, start.YawDegrees * MathF.PI / 180);
+    }
     var added = new HashSet<ulong>();
     foreach (var edit in request.Edits ?? []) MapEdits.Apply(map, edit);
     foreach (var placement in request.Placements ?? [])
@@ -62,10 +67,16 @@ try
                 road = Road.Add(map, points[0].Vector, points[1].Vector, placement.Asset);
             }
             added.Add(road.Uid);
+            road.Left.Terrain.Size = placement.LeftSize;
+            road.Right.Terrain.Size = placement.RightSize;
+            var chain = new List<Road>{road};
             var firstRoad = road;
             foreach (var point in points.Skip(2))
             {
                 road = road.Append(point.Vector, placement.Asset);
+                chain.Add(road);
+                road.Left.Terrain.Size = placement.LeftSize;
+                road.Right.Terrain.Size = placement.RightSize;
                 added.Add(road.Uid);
             }
             if (placement.Closed)
@@ -74,7 +85,24 @@ try
                 firstRoad.Node.Merge(closing.ForwardNode);
                 closing.Recalculate();
                 firstRoad.Recalculate();
+                closing.Left.Terrain.Size = placement.LeftSize;
+                closing.Right.Terrain.Size = placement.RightSize;
+                chain.Add(closing);
                 added.Add(closing.Uid);
+            }
+            if (placement.Smooth)
+            {
+                for (int i = placement.Closed ? 0 : 1; i < chain.Count; i++)
+                {
+                    var current = chain[i];
+                    var previous = chain[(i + chain.Count - 1) % chain.Count];
+                    var v = Vector3.Normalize(current.Node.Position - previous.Node.Position)
+                        + Vector3.Normalize(current.ForwardNode.Position - current.Node.Position);
+                    if (v.LengthSquared() < 0.0001f) throw new InvalidDataException("Reversing road");
+                    current.Node.FreeRotation = true;
+                    current.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.Atan2(-v.X,-v.Z));
+                }
+                foreach (var segment in chain) { segment.Material = "0"; segment.Recalculate(); }
             }
         }
         else
@@ -93,6 +121,20 @@ try
             added.Add(model.Uid);
         }
     }
+
+    var fixes = 0;
+    foreach (var t in map.MapItems.Values.OfType<Terrain>())
+    foreach (var side in new[] { t.Left.Terrain, t.Right.Terrain })
+    for (int k=0;k<side.QuadData.BrushMaterials.Count;k++)
+    {
+        var material=side.QuadData.BrushMaterials[k];
+        if (material.Name.ToString() == "profile0" && side.Profile.ToString() == "profile0")
+        {
+            material.Name = "0";
+            side.QuadData.BrushMaterials[k]=material;
+            fixes++;
+        }
+        }
 
     if (request.Output is not null)
     {
@@ -159,7 +201,10 @@ try
             look = r.RoadType.ToString(), material = r.Material.ToString(),
             left = r.Left.Look.ToString(), right = r.Right.Look.ToString()
         }).Distinct(),
-        count = items.Count, added = added.Select(uid => uid.ToString("x16")),
+        fixes, profiles = map.MapItems.Values.OfType<Terrain>().Select(t => new {
+            uid=t.Uid.ToString("x16"), left=t.Left.Terrain.Profile.ToString(), right=t.Right.Terrain.Profile.ToString(),
+            width=Math.Max(t.Left.Terrain.Size,t.Right.Terrain.Size), from=Point.From(t.Node.Position), to=Point.From(t.ForwardNode.Position)
+        }), start=Point.From(map.StartPosition), count = items.Count, added = added.Select(uid => uid.ToString("x16")),
         items = items.OrderByDescending(item => item.Added).Take(2000)
     }, json));
 }
@@ -197,12 +242,13 @@ static void Validate(Placement placement, GameModel model)
 }
 
 record Request(string? Source, string? Output, string? Name, View View, Placement[]? Placements,
-    Inspection? Inspect, Edit[]? Edits, string[]? Select);
+    Inspection? Inspect, Edit[]? Edits, string[]? Select, PlayerStart? PlayerStart);
+record PlayerStart(Point Position, float YawDegrees);
 record Inspection(string AssetPath, string Archive);
 record View(float X, float Z, float Radius);
 record Placement(string Kind, string Asset, Point? Position, Point[]? Points, string? Variant, string? Look,
     float YawDegrees, float LeftSize, float RightSize, string? ModelPath, string? Archive, string? Descriptor,
-    Connection? AttachTo, string[]? Archives, bool Closed);
+    Connection? AttachTo, string[]? Archives, bool Closed, bool Smooth);
 record Connection(string Uid, ushort Node);
 record Point(float X, float Y, float Z)
 {

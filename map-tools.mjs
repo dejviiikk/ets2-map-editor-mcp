@@ -131,7 +131,22 @@ export function registerMapTools(tool, { here, home, work, game, launchEditor, r
   const maps = path.join(work, 'map-drafts');
   const sectorFile = /^(sec[+-]\d{4}[+-]\d{4})\.[a-z]+$/i;
 
-  registerFast(tool, { work, draft, launchEditor, inspect: source => runWorker(worker, { source, select: [] }) });
+  registerFast(tool, { work, draft, launchEditor, inspect: async source => {
+    const report=await runWorker(worker,{source,select:[]});
+    if(report.fixes){
+      const temp=await fs.mkdtemp(path.join(work,'terrain-repair-'));
+      const name=path.parse(source).name;
+      const saved=await runWorker(worker,{source,output:temp,name,select:[]});
+      if(saved.count!==report.count) throw new Error('Terrain repair changed item count.');
+      const root=source.slice(0,-4);
+      for(const file of await fs.readdir(path.join(temp,name))){
+        if(!sectorFile.test(file)||file.endsWith('.layer')) continue;
+        await fs.access(path.join(root,file));
+        await fs.copyFile(path.join(temp,name,file),path.join(root,file));
+      }
+    }
+    return report;
+  } });
 
   tool('inspect_model', 'Read available variants, looks and bounding box size from a model PMD/PMG in a game HashFS archive.', {
     archive: archiveName, modelPath: pmdPath
@@ -362,6 +377,32 @@ export function registerMapTools(tool, { here, home, work, game, launchEditor, r
   }, placeItems);
 
   registerGeoTools(tool, { work, placeRoads: placeItems, sourceMap });
+  tool('set_player_start', 'Snap start near view center or specify both position and heading.', {
+    source: sourceMap, position: point.optional(), yawDegrees: z.number().min(-360).max(360).optional(), view, reverse:z.boolean().default(false)
+  }, async ({ source, position, yawDegrees, view, reverse }) => {
+    const sourceFile = await sourcePath(source);
+    if(!position || yawDegrees===undefined) {
+      const area=await runWorker(worker,{source:sourceFile,view});
+      const candidates=area.items.filter(i=>i.type==='Road').map(({points:[a,b]})=>{
+        const dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz);
+        const t=Math.max(.2,Math.min(.8,((view.x-a.x)*dx+(view.z-a.z)*dz)/(len*len)));
+        const pos={x:a.x+t*dx,y:a.y+t*(b.y-a.y)+.4,z:a.z+t*dz};
+        return {pos,len,angle:Math.atan2(-dx,-dz)*180/Math.PI,dist:Math.hypot(pos.x-view.x,pos.z-view.z)};
+      }).filter(c=>c.len>=5).sort((a,b)=>a.dist-b.dist);
+      if(!candidates.length) throw new Error('No suitable road in view.');
+      position=candidates[0].pos;
+      yawDegrees ??= candidates[0].angle+(reverse?180:0);
+    }
+    const id = crypto.randomUUID();
+    const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
+    const directory = path.join(maps, id);
+    const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName,
+      view, playerStart: { position, yawDegrees } });
+    await preserveLayers(sourceFile, path.join(directory, mapName));
+    await fs.writeFile(path.join(directory, 'map.json'), JSON.stringify({ mapName, view,
+      parentDraftId: source.kind === 'draft' ? source.id : null }));
+    return { draftId: id, mapName, directory, savedStart:result.start, position, yawDegrees, itemCount: result.count };
+  });
 
   tool('stage_map_in_editor', 'Copy a completed draft to the ETS2 user_map/map directory under its unique name for opening in the official editor. Run Recompute map there before using it in game.', {
     draftId, editorHome: editorHomeSchema

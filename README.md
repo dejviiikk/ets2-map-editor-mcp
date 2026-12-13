@@ -59,7 +59,7 @@ Operations include model move, absolute Y-axis rotation, scale, shadows, validat
 
 Run `npm test` after building the map worker. The Windows GitHub Actions workflow runs the sector regression without requiring an ETS2 installation. Rendering and game validation still require ETS2.
 
-## Fast Recompute (1.2.1, Windows)
+## Fast Recompute (1.2.2, Windows)
 
 1. Build the matching worker as described above. For drafts with roads extract def.scs first.
 2. Call `start_fast_recompute` with a completed standalone `draftId` and 1-4 explicit sector stems, e.g. `["sec-0043+0011","sec-0038+0023"]`. Optionally specify the extracted def.scs directory name in `extraction`. The server validates road type and nonempty material tokens against road_look and road_material_def in one extraction. Empty material means no explicit override. Template-side looks, PMD compatibility, missing mod assets and custom SII includes are not validated by this check.
@@ -67,7 +67,13 @@ Run `npm test` after building the map worker. The Windows GitHub Actions workflo
 4. Verify the fast_ name in the editor title. Run **Map > Recompute map**, confirm, wait until complete, then **Save Map** (Ctrl+S). Avoid editing, switching maps or saving again during this operation. The server never issues a global rebuild command. It ignores the pre-rebuild autosave. The editor may warn about temporary boundaries on that autosave.
 5. The exported state includes an output path. Only selected sectors go into the new export folder, including editor-generated .layer and optional .snd. Inspect before merging into a mod. The original draft and installed mods are untouched. A missing layer, unchanged base/aux/layer, extra sector, invalid final bounds or unexpected map blocks export. An already recomputed sector with identical bytes can therefore be rejected. Raw draft export lacks these checks.
 
-Status includes elapsedMs, phaseMs, wall-clock timingsMs and editorMs from English editor.log.txt markers. Editor load time is from game startup. Waiting for user input counts toward the 60 minute timeout. A Steam relaunch can leave pid null. The launcher log contains the command, combined stdout/stderr and original process exit details. Jobs are held in memory. Restarting MCP stops monitoring, leaving the workspace on disk.
+Status includes elapsedMs, phaseMs, wall-clock timingsMs and editorMs from English editor.log.txt markers. Editor load time is from game startup. Waiting for user input counts toward the 60 minute timeout. A Steam relaunch can leave pid null. The launcher log contains the command, combined stdout/stderr and original process exit details. State is saved atomically in job.json. After restarting MCP call resume_fast_recompute with jobId to reconnect to a running editor. Interrupted preparation or export requires cancellation and a fresh job. cancel_fast_recompute stops monitoring without closing ETS2 or changing the draft. timeoutMs accepts 30000 to 7200000 and includes user time.
+
+### Road and game checks
+
+Use preview_geo_import with minRoadLength (default 2 game units after projection), leftSize and rightSize (default 10 each). Amber marks merged edges and pink marks sharp turns over 60 degrees or blocked short edges. Inspect stats.geometry and stats.finalSegments. Only matching directed endpoints of degree two with equal road type are joined. Protected short edges block import. The default asphalt token is 0. Check custom templates separately.
+
+Use set_player_start with a draft source and view centered near a road. The nearest eligible chord of at least five units supplies heading and position. reverse flips heading. Provide both position and yawDegrees for an explicit start. Recompute the returned draft. Close the saved editor before launch_game_preview with the exported jobId. Keep the same MCP session. Preview uses -noworkshop and a fresh home with context included. Map loaded confirms loading, not driving or lane placement.
 
 ## Import roads from geographic data
 

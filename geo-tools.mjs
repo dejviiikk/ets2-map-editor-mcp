@@ -92,6 +92,55 @@ function expandWay(way, transform, raster, distanceStep, shared, counts) {
   return { shape, fixed };
 }
 
+export function roadChains(roads, min=2) {
+  const key=p=>[p.x,p.y,p.z].join(',');
+  const degree=new Map();
+  for(const r of roads) for(const [i,p] of r.points.entries()){
+    const k=key(p);
+    degree.set(k,(degree.get(k)??0)+(r.closed || (i && i<r.points.length-1)?2:1));
+  }
+  const chains=structuredClone(roads), warnings=[];
+  for(const a of chains){
+    if(a.closed || a.used) continue;
+    a.ids=[a.osmWayId];
+    for(const front of [false,true]) while(true){
+      const k=key(a.points.at(front?0:-1));
+      if(degree.get(k)!==2) break;
+      const b=chains.find(b=>b!==a&&!b.used&&!b.closed&&b.asset===a.asset&&key(b.points.at(front?-1:0))===k);
+      if(!b) break;
+      b.used=true;
+      a.ids.push(...(b.ids??[b.osmWayId]));
+      if(front) a.points.unshift(...b.points.slice(0,-1));
+      else a.points.push(...b.points.slice(1));
+      if(key(a.points[0])===key(a.points.at(-1))){a.closed=true;a.points.pop();break;}
+    }
+  }
+  const result=[];
+  for(const r of chains.filter(r=>!r.used)){
+    const p=r.points;
+    const free=i=>degree.get(key(p[i]))===2 && (r.closed || (i>0&&i<p.length-1));
+    let blocked=false;
+    for(let i=0;i<p.length-(r.closed?0:1);){
+      const j=(i+1)%p.length,from=p[i],to=p[j];
+      if(Math.hypot(from.x-to.x,from.z-to.z)>=min){i++;continue;}
+      const drop=free(j)?j:free(i)?i:-1;
+      blocked=drop<0||p.length<=(r.closed?3:2);
+      warnings.push({from,to,kind:blocked?'blocked':'merged',way:r.osmWayId});
+      if(blocked) break;
+      p.splice(drop,1);
+      i=Math.max(0,drop-1);
+    }
+    if(blocked) continue;
+    for(let i=r.closed?0:1;i<p.length-(r.closed?0:1);i++){
+      const a=p.at(i-1),b=p[i],c=p[(i+1)%p.length];
+      const angle=Math.atan2(b.x-a.x,b.z-a.z)-Math.atan2(c.x-b.x,c.z-b.z);
+      if(Math.cos(angle)<0.5) warnings.push({from:b,to:c,kind:'sharp',way:r.osmWayId});
+    }
+    result.push(r);
+  }
+  return {chains:result,warnings};
+}
+
 function makePlan(osm, raster, options) {
   const { ways, skipped } = readOsm(osm);
   if (ways.length > 500) throw new Error('Use an OSM extract with at most 500 supported roads.');
@@ -138,6 +187,9 @@ function makePlan(osm, raster, options) {
     });
   }
   if (!roads.length) throw new Error('No usable roads in the selected extract and DEM coverage.');
+  const geometry=roadChains(roads,options.minRoadLength);
+  stats.geometry=geometry.warnings;
+  stats.finalSegments=geometry.chains.reduce((n,r)=>n+r.points.length-(r.closed?0:1),0);
   return { roads, stats };
 }
 
@@ -156,6 +208,7 @@ async function image(plan) {
     '" fill="none" stroke="' + color + '" stroke-width="' + stroke + '" stroke-linecap="round"/>';
   const roads = plan.roads.map(road => line(road.closed ? [...road.points, road.points[0]] : road.points, colors[road.category], 3));
   const flags = plan.roads.flatMap(road => road.flags.map(flag => line([flag.from, flag.to], '#fc6574', 4)));
+  for(const w of plan.stats.geometry) flags.push(line([w.from,w.to],w.kind==='merged'?'#ffbd42':'#ff3388',7));
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="862">' +
     '<rect width="800" height="862" fill="#15222e"/>' + roads.join('') + flags.join('') +
     '<g fill="white" font-family="Arial" font-size="14">' +
@@ -191,7 +244,10 @@ export function registerGeoTools(tool, { work, placeRoads, sourceMap }) {
     horizontalTolerance: z.number().min(0.01).max(200).default(2),
     verticalTolerance: z.number().min(0.01).max(200).default(1),
     sampleSpacing: z.number().min(2).max(200).default(20),
-    maxGrade: z.number().min(1).max(100).default(12)
+    maxGrade: z.number().min(1).max(100).default(12),
+    minRoadLength: z.number().min(1.3).max(50).default(2),
+    leftSize: z.number().min(0).max(100).default(10),
+    rightSize: z.number().min(0).max(100).default(10)
   }, async ({ osm, dem, calibration, ...options }) => {
     const fit = calibrate(calibration);
     const input = await readInput(work, osm);
@@ -227,9 +283,14 @@ export function registerGeoTools(tool, { work, placeRoads, sourceMap }) {
     if (!allowIncomplete && (plan.stats.noElevation || plan.stats.missingGeometry || plan.stats.degenerate)) {
       throw new Error('The plan skipped roads with incomplete geometry, missing DEM coverage or sub-meter segments.');
     }
+    const {chains,warnings}=roadChains(plan.roads,plan.options.minRoadLength);
+    if(!chains.length || warnings.some(w=>w.kind==='blocked')) throw new Error('Short segment between protected nodes. Adjust calibration or minimum.');
+    if(!allowSteep && chains.some(r=>grades(r.closed?[...r.points,r.points[0]]:r.points,plan.options.maxGrade).length))
+      throw new Error('Merged road exceeds grade limit.');
     return placeRoads({
       source, label, view: plan.view,
-      placements: plan.roads.map(road => ({ kind: 'road', asset: road.asset, closed: road.closed, points: road.points })),
+      placements: chains.map(road => ({ kind: 'road', smooth:true, asset: road.asset, closed: road.closed, points: road.points,
+        leftSize: plan.options.leftSize ?? 10, rightSize: plan.options.rightSize ?? 10 })),
       geography: { planId, provenance: plan.provenance, calibration: plan.fit, options: plan.options,
         ways: plan.roads.map(({ points, flags, ...road }) => road) }
     });
