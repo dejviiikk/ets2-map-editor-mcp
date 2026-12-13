@@ -26,6 +26,14 @@ test('UID edits, sector conflicts, history and connected road loops', async () =
   }
   try {
     await client.connect(transport);
+    const far = await call('place_map_items', { view: {x:-150000,z:93100,radius:500}, placements: [
+      road([point(-150000,93100),point(-149950,93100)]),
+      road([point(-171000,45000),point(-170950,45000)])
+    ] });
+    for (const [sector,x,z] of [['sec-0038+0023',-38,23],['sec-0043+0011',-43,11]]) {
+      const bytes = await fs.readFile(path.join(work,'map-drafts',far.draftId,far.mapName,sector+'.desc'));
+      assert.deepEqual([4,8,12,16].map(i=>bytes.readInt32LE(i)),[x,z,x+1,z+1].map(n=>n*1024000));
+    }
     const base = await call('place_map_items', { view, placements: [
       road([point(0, 0), point(30, 0)]), road([point(50, 0), point(80, 0)]),
       { kind: 'terrain', asset: '0', points: [point(0, 20), point(50, 20)], leftSize: 10, rightSize: 12 }

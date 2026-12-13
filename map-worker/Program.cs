@@ -97,6 +97,15 @@ try
     if (request.Output is not null)
     {
         Directory.CreateDirectory(request.Output);
+        foreach (var sector in map.Sectors.Values)
+        {
+            var origin = new Vector2(sector.Coordinate.X, sector.Coordinate.Z) * 4000;
+            if (sector.MinBoundary == Vector2.Zero && sector.MaxBoundary == new Vector2(4000))
+            {
+                sector.MinBoundary = origin;
+                sector.MaxBoundary = origin + new Vector2(4000);
+            }
+        }
         map.Save(request.Output, request.Name!, false);
         map = Map.Open(Path.Combine(request.Output, request.Name + ".mbd"));
         if (added.Any(uid => !map.MapItems.ContainsKey(uid)))
@@ -146,6 +155,10 @@ try
     }
     Console.WriteLine(JsonSerializer.Serialize(new
     {
+        roads = map.MapItems.Values.OfType<Road>().Select(r => new {
+            look = r.RoadType.ToString(), material = r.Material.ToString(),
+            left = r.Left.Look.ToString(), right = r.Right.Look.ToString()
+        }).Distinct(),
         count = items.Count, added = added.Select(uid => uid.ToString("x16")),
         items = items.OrderByDescending(item => item.Added).Take(2000)
     }, json));

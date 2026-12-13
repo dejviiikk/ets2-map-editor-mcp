@@ -17,7 +17,7 @@ const home = path.resolve(process.env.ETS2_HOME ?? path.join(os.homedir(), 'Docu
 const work = path.resolve(process.env.ETS2_WORK ?? path.join(here, 'data'));
 const extractor = process.env.ETS2_EXTRACTOR ?? path.join(here, 'scs_extractor.exe');
 const exe = path.join(game, 'bin', 'win_x64', 'eurotrucks2.exe');
-const server = new McpServer({ name: 'ets2-map-tools', version: '1.2.0' }, {
+const server = new McpServer({ name: 'ets2-map-tools', version: '1.2.1' }, {
   instructions: 'ETS2 map modding workflow. Find asset IDs in definitions. Use preview_map_area to see saved map positions. Use place_map_items to add models and road chains in a new draft based on a saved map, then inspect the returned image and stage the draft for the official editor. The preview is schematic. Editor scripts are files for the mapper to run in the game console.'
 });
 
@@ -286,10 +286,11 @@ tool('editor_startup_timing', 'Read startup milestones and longest timestamp gap
 tool('launch_editor', 'Open ETS2 Map Editor. Set map to europe for -edit europe. Set editorHome to fast or an isolated home whose mod folder contains only the packages needed. Use forceMods only in that isolated home.', {
   map: segment.optional(), disableWorkshop: z.boolean().optional(), editorHome: editorHomeSchema,
   forceMods: z.boolean().optional()
-}, async ({ map, disableWorkshop, editorHome, forceMods }) => {
-  if (editor && editor.exitCode === null && editor.signalCode === null) throw new Error('An editor process is already open from this session.');
-  const args = ['-edit'];
-  if (map) args.push(map);
+}, launchEditor);
+
+async function launchEditor({ map, disableWorkshop, editorHome, forceMods }) {
+  if (editor && editor.exitCode === null && editor.signalCode === null) throw new Error('Editor already running.');
+  const args = [];
   const selectedHome = resolveEditorHome(editorHome, home, work);
   if (forceMods && (!editorHome || selectedHome.toLowerCase() === path.resolve(home).toLowerCase())) {
     throw new Error('Use forceMods only with a separate editor home.');
@@ -297,19 +298,57 @@ tool('launch_editor', 'Open ETS2 Map Editor. Set map to europe for -edit europe.
   if (editorHome) {
     if (editorHome === 'fast') await fs.mkdir(selectedHome, { recursive: true });
     else if (!(await fs.stat(selectedHome)).isDirectory()) throw new Error('Editor home must be a directory.');
-    args.push('-homedir', path.dirname(selectedHome), '-nointro');
+    args.push('-homedir', path.dirname(selectedHome));
   }
   if (disableWorkshop ?? Boolean(editorHome)) args.push('-noworkshop');
   if (forceMods) args.push('-force_mods');
   args.push('-unlimitedlog');
-  editor = await start(exe, args, path.dirname(exe));
-  const launched = editor;
-  await new Promise(resolve => setTimeout(resolve, 1500));
-  if (launched.exitCode !== null || launched.signalCode !== null) {
-    throw new Error(`ETS2 exited during launch (code ${launched.exitCode}, signal ${launched.signalCode}). Check Steam and the isolated editor log.`);
+  if (editorHome) args.push('-nointro');
+  args.push('-edit');
+  if (map) args.push(map);
+  const command = [exe, ...args].map(v => /\s/.test(v) ? '"' + v + '"' : v).join(' ');
+  const log = path.join(work, 'launch-' + crypto.randomUUID() + '.log');
+  await fs.mkdir(work, { recursive: true });
+  const file = await fs.open(log, 'wx');
+  const editorLog = path.join(selectedHome, 'editor.log.txt');
+  const previous = await fs.stat(editorLog).then(s => s.birthtimeMs + ':' + s.mtimeMs, () => null);
+  let launched;
+  try {
+    await file.write(command + '\n');
+    if (editor && editor.exitCode === null && editor.signalCode === null) throw new Error('Editor already running.');
+    launched = editor = spawn(exe, args, { cwd: path.dirname(exe), detached: false,
+      stdio: ['ignore', file.fd, file.fd] });
+    await new Promise((resolve, reject) => {
+      launched.once('error', reject);
+      launched.once('spawn', resolve);
+    });
+    launched.once('exit', (code, signal) => {
+      fs.appendFile(log, '\nLauncher exit code=' + code + ' signal=' + signal + '\n').catch(() => {});
+    });
+    launched.unref();
+  } catch (error) {
+    await file.write(error.message);
+    throw new Error(command + '\n' + error.message + '\n' + log);
+  } finally { await file.close(); }
+  // Steam can replace the original process even on successful launches.
+  for (let i = 0; i < 80; i++) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const stat = await fs.stat(editorLog).catch(() => null);
+    if (!stat || previous === stat.birthtimeMs + ':' + stat.mtimeMs) continue;
+    const line = (await fs.readFile(editorLog,'utf8')).split('\n').find(l => l.includes('[sys] Command line:'));
+    if (line && line.replaceAll('"','').split(/\s+/).includes('-edit') &&
+        (!map || line.replaceAll('"','').split(/\s+/).includes(map))) {
+      return { launcherPid: launched.pid, pid: launched.exitCode === null ? launched.pid : null,
+        command, log, args, home:selectedHome, state:'started', verifyWith:'editor_startup_timing' };
+    }
   }
-  return { pid: editor.pid, args, home: selectedHome, state: 'started', verifyWith: 'editor_startup_timing' };
-});
+  if (launched.exitCode !== null || launched.signalCode !== null) {
+    const reason = 'ETS2 exited during launch (code ' + launched.exitCode + ', signal ' + launched.signalCode + ')';
+    await fs.appendFile(log, '\n' + reason);
+    throw new Error(command + '\n' + log + '\n' + (await fs.readFile(log, 'utf8')).slice(-4096));
+  }
+  return { pid: launched.pid, command, log, args, home: selectedHome, state: 'awaitingEditorLog', verifyWith: 'editor_startup_timing' };
+}
 
 tool('prepare_editor_script', 'Generate a command script for the ETS2 in-game console. The mapper must run the returned exec command. Build checks map items; save writes the current map; text exports debug data.', {
   commands: z.array(z.enum(['edit_build', 'edit_save', 'edit_save_text'])).min(1).max(3),
@@ -321,5 +360,5 @@ tool('prepare_editor_script', 'Generate a command script for the ETS2 in-game co
   return { file, consoleCommand: 'exec /home/' + name };
 });
 
-registerMapTools(tool, { here, home, work, game, resolveModel });
+registerMapTools(tool, { here, home, work, game, launchEditor, resolveModel });
 await server.connect(new StdioServerTransport());

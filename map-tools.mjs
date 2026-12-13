@@ -1,3 +1,4 @@
+import { registerFast, preserveLayers } from './fast.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
@@ -125,10 +126,12 @@ async function mapImage(items, { x, z, radius }) {
   return sharp(Buffer.from(svg)).png().toBuffer();
 }
 
-export function registerMapTools(tool, { here, home, work, game, resolveModel }) {
+export function registerMapTools(tool, { here, home, work, game, launchEditor, resolveModel }) {
   const worker = path.join(here, 'map-worker-bin', 'MapWorker.exe');
   const maps = path.join(work, 'map-drafts');
   const sectorFile = /^(sec[+-]\d{4}[+-]\d{4})\.[a-z]+$/i;
+
+  registerFast(tool, { work, draft, launchEditor, inspect: source => runWorker(worker, { source, select: [] }) });
 
   tool('inspect_model', 'Read available variants, looks and bounding box size from a model PMD/PMG in a game HashFS archive.', {
     archive: archiveName, modelPath: pmdPath
@@ -264,6 +267,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     const mapName = 'mcp_' + id.replaceAll('-', '').slice(0, 16);
     const directory = path.join(maps, id);
     const result = await runWorker(worker, { source, output: directory, name: mapName, view, edits: operations });
+    await preserveLayers(source, path.join(directory, mapName));
     const files = sectorChanges(before, await sectorHashes(path.join(directory, mapName)));
     const changedSectors = [...new Set(files.map(entry => sectorFile.exec(entry.file)[1]))];
     const response = await preview(result, view, { draftId: id, parentDraftId: draftId, changedSectors, files });
@@ -340,6 +344,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
       return { ...item, ...await models.get(item.asset) };
     }));
     const result = await runWorker(worker, { source: sourceFile, output: directory, name: mapName, view, placements: verifiedPlacements });
+    await preserveLayers(sourceFile, path.join(directory, mapName));
     const files = await fs.readdir(path.join(directory, mapName));
     const writtenSectors = [...new Set(files.map(file => sectorFile.exec(file)?.[1]).filter(Boolean))].sort();
     const changes = before ? sectorChanges(before, await sectorHashes(path.join(directory, mapName))) : undefined;
@@ -370,7 +375,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     for (const part of parts.sort((a, b) => Number(a.endsWith('.mbd')) - Number(b.endsWith('.mbd')))) {
       await fs.cp(path.join(directory, part), path.join(target, part), { recursive: true, errorOnExist: true, force: false });
     }
-    return { mapName, mapFile: path.join(target, mapName + '.mbd'), editorCommand: 'edit ' + mapName };
+    return { warning: "Recompute and save before game use.", mapName, mapFile: path.join(target, mapName + '.mbd'), editorCommand: 'edit ' + mapName };
   });
 
   tool('export_map_sectors', 'Copy selected draft sec files into an existing or new map sector directory such as src/mod/map/europe. Reports overlap with optional extracted sector directories and refuses to overwrite output files. Set checkOnly to preview.', {
@@ -402,7 +407,7 @@ export function registerMapTools(tool, { here, home, work, game, resolveModel })
     for (const file of files) {
       await fs.copyFile(path.join(root, file), path.join(destination, file), 1);
     }
-    return { copied: true, files, overlaps };
+    return { warning: "Raw draft. Recompute and save before game use.", copied: true, files, overlaps };
   });
 
   tool('archive_map_draft', 'Move a completed draft out of the active drafts folder without deleting its files. Does not touch staged maps.', {
