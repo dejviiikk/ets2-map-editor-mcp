@@ -39,16 +39,19 @@ export async function validateRoads(work, roads, extraction) {
   if (!roads.length) return;
   const root = path.join(work, 'extracted');
   const dirs = extraction ? [extraction] : (await fs.readdir(root)).filter(n => /^def\.scs-\w+$/.test(n));
+  let fingerprint;
   const looks = new Set(), materials = new Set();
   for (const dir of dirs) {
     const world = path.join(root, dir, 'def', 'world');
     const files = await fs.readdir(world).catch(e => { if (e.code === 'ENOENT') return []; throw e; });
-    for (const file of files.filter(n => /^road_(look|material)\..*sii$/i.test(n))) {
+    const digest = createHash("sha256").update(dir);
+    for (const file of files.sort().filter(n => /^road_(look|material)\..*sii$/i.test(n))) {
       const text = (await fs.readFile(path.join(world,file),'utf8')).replace(/#.*|\/\/.*/g,'');
+      digest.update(JSON.stringify([file,text]));
       for (const [,token] of text.matchAll(/\broad_look\s*:\s*road\.(\w+)/g)) looks.add(token);
       for (const [,token] of text.matchAll(/\broad_material_def\s*:\s*road_mat\.(\w+)/g)) materials.add(token);
     }
-    if (looks.size && materials.size) break;
+    if (looks.size && materials.size) { fingerprint = digest.digest("hex"); break; }
     looks.clear();
     materials.clear();
   }
@@ -57,13 +60,56 @@ export async function validateRoads(work, roads, extraction) {
     if (!looks.has(look)) throw new Error('Unknown road look ' + look);
     if (material && !materials.has(material)) throw new Error('Unknown road material ' + material);
   }
+  return fingerprint;
+}
+
+// Keep an independent copy. A user may move or edit an export after publication.
+function cachePath(job, sector) {
+  return path.join(path.dirname(job.workspace),'cache-v1',job.keys[sector]);
+}
+
+async function reuse(job,sector) {
+  const dir = cachePath(job,sector);
+  try {
+    const manifest = JSON.parse(await fs.readFile(path.join(dir,'manifest.json'),'utf8'));
+    for (const ext of extensions) {
+      if (ext==='snd' && !manifest.snd && !job.before[sector+'.snd']) continue;
+      const file = sector+'.'+ext;
+      const bytes = await fs.readFile(path.join(dir,file));
+      if (!bytes.length || hash(bytes)!==manifest[ext]) return false;
+      if (ext==='desc') descriptor(bytes,sector);
+    }
+    return true;
+  } catch { return false; }
+}
+
+async function remember(job,sector,checks) {
+  const dir = cachePath(job,sector);
+  await fs.mkdir(dir,{recursive:true});
+  const manifest = {};
+  for (const ext of extensions) {
+    const file = sector+'.'+ext;
+    if (!checks.has(file)) continue;
+    manifest[ext] = checks.get(file);
+    await fs.copyFile(path.join(job.output,file),path.join(dir,file));
+  }
+  const temp = path.join(dir,job.jobId+'.tmp');
+  await fs.writeFile(temp,JSON.stringify(manifest));
+  await fs.rename(temp,path.join(dir,'manifest.json'));
 }
 
 async function prepare(job, draft, inspect, work, extraction) {
-  const { directory, mapName } = await draft(job.draftId);
+  const { directory, mapName, changedSectors } = await draft(job.draftId);
   if (!/^[\w-]+$/.test(mapName) || /^europe$/i.test(mapName)) throw new Error('Standalone drafts only.');
   const source = path.join(directory,mapName);
   const files = new Set(await fs.readdir(source));
+  if (!job.sectors.length) {
+    const targets = changedSectors ?? [...files].filter(f=>f.endsWith('.base')).map(f=>f.slice(0,-5)).filter(s=>id.test(s));
+    job.sectors = [...new Set(targets)].sort();
+    if (!job.sectors.length) throw new Error('No changed sectors. Specify sectors to rebuild manually.');
+    if (job.sectors.length > 4) throw new Error('More than four sectors. Select up to four: '+job.sectors.join(', '));
+  }
+  if (!job.sectors.every(s=>id.test(s))) throw new Error('Invalid sector name.');
   const wanted = job.sectors.map(coords);
   for (const s of job.sectors) if (!files.has(s+'.base')) throw new Error('Missing sector ' + s);
   job.loaded = [...files].filter(f => f.endsWith('.base')).map(f => f.slice(0,-5)).filter(s => {
@@ -91,7 +137,19 @@ async function prepare(job, draft, inspect, work, extraction) {
   job.context=job.loaded.filter(s=>!job.sectors.includes(s));
   job.profiles=result.profiles??[];
   job.roads = result.roads;
-  await validateRoads(work, job.roads, extraction);
+  const definitions = await validateRoads(work, job.roads, extraction);
+  const header = hash(await fs.readFile(job.root+'.mbd'));
+  job.keys = {};
+  job.cached = [];
+  for (const sector of job.sectors) {
+    const [x,z] = coords(sector);
+    const inputs = Object.entries(job.before).sort().filter(([file])=>{
+      const [a,b] = coords(file.split('.')[0]);
+      return Math.max(Math.abs(x-a),Math.abs(z-b)) <= 1;
+    });
+    job.keys[sector] = hash(JSON.stringify(['1.2.3',sector,header,definitions,inputs]));
+    if (!job.force && await reuse(job,sector)) job.cached.push(sector);
+  }
 }
 
 // The first save is an autosave before the rebuild. Never publish it.
@@ -149,11 +207,18 @@ export async function exportSaved(job) {
   await fs.mkdir(temp);
   const checks = new Map();
   for (const s of job.sectors) {
-    let rewritten = false;
+    const hit = job.cached?.includes(s);
+    const dir = hit ? cachePath(job,s) : job.root;
+    const manifest = hit && JSON.parse(await fs.readFile(path.join(dir,'manifest.json'),'utf8'));
+    let rewritten = hit;
     for (const ext of extensions) {
       const file = s+'.'+ext;
-      if (ext === 'snd' && !files.includes(file)) continue;
-      const bytes = await fs.readFile(path.join(job.root,file));
+      if (ext === 'snd' && (hit ? !manifest.snd : !files.includes(file))) {
+        if (job.before[file]) throw new Error('Missing ' + file);
+        continue;
+      }
+      const bytes = await fs.readFile(path.join(dir,file));
+      if (hit && hash(bytes)!==manifest[ext]) throw new Error('Cache changed during export.');
       if (!bytes.length) throw new Error('Empty ' + file);
       if (ext === 'desc') descriptor(bytes,s);
       checks.set(file, hash(bytes));
@@ -163,12 +228,16 @@ export async function exportSaved(job) {
     if (!rewritten) throw new Error('No recomputed data detected for ' + s);
   }
   for (const [file,digest] of checks) {
+    if (job.cached?.includes(file.split('.')[0])) continue;
     if (hash(await fs.readFile(path.join(job.root,file))) !== digest) throw new Error('Save changed during export.');
   }
   const output = path.join(job.workspace,'export');
   if(job.cancelled) return;
   sync.renameSync(temp,output);
   job.output = output;
+  if (job.keys) for (const s of job.sectors) {
+    if (!job.cached.includes(s)) await remember(job,s,checks).catch(e=>{job.cacheWarning=e.message;});
+  }
 }
 
 export function registerFast(tool, { work, draft, inspect, launchEditor }) {
@@ -200,7 +269,7 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
   function status({jobId}) {
     const job = restore(jobId);
     if (!job) throw new Error('Unknown job in this server session.');
-    const { before, since, started, ended, ...info } = job;
+    const { before, keys, since, started, ended, ...info } = job;
     const now = ended ?? Date.now();
     return { ...info, elapsedMs: now-started, phaseMs: now-since };
   }
@@ -218,6 +287,13 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
       if(!resume){
       await prepare(job,draft,inspect,work,extraction);
       if(job.ended) return;
+      if (job.cached.length === job.sectors.length) {
+        job.instructions = 'Verified cache hit. No editor action required.';
+        phase(job,'export');
+        await exportSaved(job);
+        phase(job,'exported');
+        return;
+      }
       phase(job,'launch');
       job.launch = await launchEditor({editorHome:job.workspace,map:job.mapName,disableWorkshop:true});
       phase(job,'loading');
@@ -251,11 +327,11 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
     } catch (e) { if (!job.cancelled) { job.error = e.message; phase(job,'failed'); } }
   }
 
-  tool('start_fast_recompute','Launch only selected draft sectors and adjacent context. Run Map > Recompute map then Save Map in ETS2. Automatic export after save.',{
-    draftId:z.string().uuid(), sectors:z.array(z.string().regex(id)).min(1).max(4),
+  tool('start_fast_recompute','Omit sectors for changed sectors or a small initial draft. Verified cache hits skip launch. Use force to refresh. Run Map > Recompute map then Save Map in ETS2. Automatic export after save.',{
+    draftId:z.string().uuid(), sectors:z.array(z.string().regex(id)).min(1).max(4).optional(), force:z.boolean().default(false),
     extraction:z.string().regex(/^def\.scs-[\w-]+$/).optional(),
     timeoutMs:z.number().int().min(30000).max(7200000).default(3600000)
-  }, async ({draftId,sectors,extraction,timeoutMs}) => {
+  }, async ({draftId,sectors,extraction,timeoutMs,force}) => {
     if ([...jobs.values()].some(j => !j.ended)) throw new Error('A recompute is already active.');
     const jobId = randomUUID();
     const workspace = path.join(work,'recompute',jobId);
@@ -263,7 +339,7 @@ export function registerFast(tool, { work, draft, inspect, launchEditor }) {
     const mapName = 'fast_'+jobId.replaceAll('-','').slice(0,16);
     const root = path.join(home,'mod','user_map','map',mapName);
     const started = Date.now();
-    const job = { jobId, draftId, workspace, home, mapName, root, sectors:[...new Set(sectors)],
+    const job = { jobId, draftId, workspace, home, mapName, root, force, sectors:[...new Set(sectors)],
       started, since:started, timeoutMs, phase:'prepare', timingsMs:{}, before:{},
       instructions:'Verify the fast_ map, run Map > Recompute map, then Save Map. Keep MCP connected.' };
     jobs.set(jobId,job);

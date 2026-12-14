@@ -50,6 +50,15 @@ try
         }
         else if (placement.Points is { Length: > 1 } points)
         {
+            var minimum = Math.Max(1.3f, placement.MinRoadLength);
+            void CheckLength(Vector3 a, Vector3 b)
+            {
+                if (new Vector2(a.X-b.X, a.Z-b.Z).Length() < minimum)
+                    throw new InvalidDataException($"Road segment shorter than {minimum} horizontal units.");
+            }
+            for (int i = 1; i < points.Length; i++)
+                CheckLength(points[i-1].Vector, points[i].Vector);
+            if (placement.Closed) CheckLength(points[^1].Vector, points[0].Vector);
             Road road;
             if (placement.AttachTo is { } connection)
             {
@@ -60,6 +69,7 @@ try
                 var nodePosition = prefab.Nodes[connection.Node].Position;
                 if (Vector3.Distance(points[0].Vector, nodePosition) > 0.1f)
                     throw new InvalidDataException("Use the existing prefab node position as the first road point.");
+                CheckLength(nodePosition, points[1].Vector);
                 road = prefab.AppendRoad(connection.Node, points[1].Vector, placement.Asset);
             }
             else
@@ -90,19 +100,22 @@ try
                 chain.Add(closing);
                 added.Add(closing.Uid);
             }
-            if (placement.Smooth)
+            if (placement.AttachTo is null)
             {
-                for (int i = placement.Closed ? 0 : 1; i < chain.Count; i++)
+                // One frame per shared node. Limit grade at crests and valleys
+                // independently of horizontal curvature and sample spacing.
+                for (int i = 0; i < points.Length; i++)
                 {
-                    var current = chain[i];
-                    var previous = chain[(i + chain.Count - 1) % chain.Count];
-                    var v = Vector3.Normalize(current.Node.Position - previous.Node.Position)
-                        + Vector3.Normalize(current.ForwardNode.Position - current.Node.Position);
-                    if (v.LengthSquared() < 0.0001f) throw new InvalidDataException("Reversing road");
-                    current.Node.FreeRotation = true;
-                    current.Node.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.Atan2(-v.X,-v.Z));
+                    var node = i == chain.Count ? road.ForwardNode : chain[i].Node;
+                    var prev = i == 0 && !placement.Closed ? null : chain[(i+chain.Count-1)%chain.Count];
+                    var next = i == chain.Count ? null : chain[i];
+                    MapEdits.AlignRoadNode(node, prev, next);
                 }
-                foreach (var segment in chain) { segment.Material = "0"; segment.Recalculate(); }
+                foreach (var segment in chain)
+                {
+                    if (placement.Smooth) segment.Material = "0";
+                    segment.Recalculate();
+                }
             }
         }
         else
@@ -190,6 +203,8 @@ try
             Model model => new { scale = Point.From(model.Scale), model.Shadows, rotation = new {
                 model.Node.Rotation.X, model.Node.Rotation.Y, model.Node.Rotation.Z, model.Node.Rotation.W } },
             Road road => new { road.Length, leftSize = road.Left.Terrain.Size, rightSize = road.Right.Terrain.Size,
+                startTangent = Point.From(Vector3.Transform(-Vector3.UnitZ, road.Node.Rotation)),
+                endTangent = Point.From(Vector3.Transform(-Vector3.UnitZ, road.ForwardNode.Rotation)),
                 startUid = road.Node.Uid.ToString("x16"), endUid = road.ForwardNode.Uid.ToString("x16") },
             _ => null
         };
@@ -248,7 +263,7 @@ record Inspection(string AssetPath, string Archive);
 record View(float X, float Z, float Radius);
 record Placement(string Kind, string Asset, Point? Position, Point[]? Points, string? Variant, string? Look,
     float YawDegrees, float LeftSize, float RightSize, string? ModelPath, string? Archive, string? Descriptor,
-    Connection? AttachTo, string[]? Archives, bool Closed, bool Smooth);
+    Connection? AttachTo, string[]? Archives, bool Closed, bool Smooth, float MinRoadLength = 1.3f);
 record Connection(string Uid, ushort Node);
 record Point(float X, float Y, float Z)
 {

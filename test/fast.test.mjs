@@ -53,17 +53,19 @@ test('isolated draft includes diagonal context, exports target only and blocks e
   await fs.writeFile(path.join(revision,target+'.base'),'base');
   await preserveLayers(src+'.mbd',revision);
   assert.equal(await fs.readFile(path.join(revision,target+'.layer'),'utf8'),'layer');
+  let launches=0;
   const tools={};
-  registerFast((n,d,s,h)=>tools[n]=h,{work,draft:async mapName=>({directory:work,mapName}),
+  registerFast((n,d,s,h)=>tools[n]=h,{work,draft:async mapName=>({directory:work,mapName,changedSectors:[target]}),
     inspect:async()=>({roads:[]}),launchEditor:async({editorHome,map})=>{
+      launches++;
       const home=path.join(editorHome,'Euro Truck Simulator 2');
       const root=path.join(home,'mod','user_map','map',map);
       await fs.writeFile(path.join(root,target+'.layer'),'new');
       await fs.writeFile(path.join(home,'editor.log.txt'),load.replace('test',map)+save+rebuild+save);
       return {};
     }});
-  async function run(draftId){
-    let j=await tools.start_fast_recompute({draftId,sectors:[target]});
+  async function run(draftId,sectors,force=false){
+    let j=await tools.start_fast_recompute({draftId,sectors,force});
     for(let i=0;i<100 && !['exported','failed'].includes(j.phase);i++){
       await new Promise(r=>setTimeout(r,50));
       j=tools.fast_recompute_status(j);
@@ -71,12 +73,24 @@ test('isolated draft includes diagonal context, exports target only and blocks e
     return j;
   }
   assert.match((await run('europe')).error,/Standalone/);
-  const j=await run('test');
+  const j=await run('test',[target]);
   assert.equal(j.phase,'exported',j.error);
   assert.deepEqual(j.loaded.sort(),[near,target].sort());
   assert.equal((await fs.readdir(j.output)).length,5);
   assert.equal(await fs.readFile(path.join(j.output,target+'.layer'),'utf8'),'new');
   assert.deepEqual(await fs.readFile(path.join(src,target+'.desc')),desc);
+  const hit=await run('test');
+  assert.equal(hit.phase,'exported',hit.error);
+  assert.deepEqual(hit.cached,[target]);
+  assert.equal(launches,1);
+  assert.equal(await fs.readFile(path.join(hit.output,target+'.layer'),'utf8'),'new');
+  const cache=path.join(work,'recompute','cache-v1');
+  await fs.writeFile(path.join(cache,(await fs.readdir(cache))[0],target+'.layer'),'bad');
+  assert.deepEqual((await run('test')).cached,[]);
+  await fs.writeFile(path.join(src,near+'.aux'),'changed');
+  assert.deepEqual((await run('test')).cached,[]);
+  assert.deepEqual((await run('test',[target],true)).cached,[]);
+  assert.equal(launches,4);
   const restarted={};
   registerFast((n,d,s,h)=>restarted[n]=h,{work});
   assert.equal(restarted.fast_recompute_status(j).phase,'exported');

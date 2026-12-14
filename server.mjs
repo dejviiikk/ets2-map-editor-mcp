@@ -17,7 +17,7 @@ const home = path.resolve(process.env.ETS2_HOME ?? path.join(os.homedir(), 'Docu
 const work = path.resolve(process.env.ETS2_WORK ?? path.join(here, 'data'));
 const extractor = process.env.ETS2_EXTRACTOR ?? path.join(here, 'scs_extractor.exe');
 const exe = path.join(game, 'bin', 'win_x64', 'eurotrucks2.exe');
-const server = new McpServer({ name: 'ets2-map-tools', version: '1.2.2' }, {
+const server = new McpServer({ name: 'ets2-map-tools', version: '1.2.3' }, {
   instructions: 'ETS2 map modding workflow. Find asset IDs in definitions. Use preview_map_area to see saved map positions. Use place_map_items to add models and road chains in a new draft based on a saved map, then inspect the returned image and stage the draft for the official editor. The preview is schematic. Editor scripts are files for the mapper to run in the game console.'
 });
 
@@ -372,9 +372,9 @@ tool('launch_game_preview','Run an exported fast map in a fresh isolated game ho
   const src=path.join(dir,'Euro Truck Simulator 2',rel);
   await fs.mkdir(dest,{recursive:true});
   await fs.copyFile(src+'.mbd',dest+'.mbd');
-  for(const name of await fs.readdir(src)){
+  for(const source of [src,path.join(dir,"export")]) for(const name of await fs.readdir(source)){
     if(/^sec[+-]\d{4}[+-]\d{4}\.(base|aux|data|snd|desc|layer)$/.test(name))
-      await fs.copyFile(path.join(src,name),path.join(dest,name));
+      await fs.copyFile(path.join(source,name),path.join(dest,name));
   }
   const args=['-nosingle','-preview','/map/'+map+'.mbd','-previewconfig','/preview_config/1_run_normally.cfg','-homedir',root,'-noworkshop','-unlimitedlog'];
   const child=await start(exe,args,path.dirname(exe));

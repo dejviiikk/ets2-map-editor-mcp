@@ -92,7 +92,28 @@ function expandWay(way, transform, raster, distanceStep, shared, counts) {
   return { shape, fixed };
 }
 
+// Explicit ordered selection for a divided highway modeled by a two-way look.
+export function singleCorridor(geometry, order, minimum=2) {
+  if (geometry.warnings.some(w=>w.kind==='blocked')) throw new Error('Blocked road in source plan');
+  const used=new Set(), points=[];
+  let asset;
+  for(const index of order){
+    const chain=geometry.chains[Math.abs(index)-1];
+    if(!chain || chain.closed || used.has(chain) || (asset && asset!==chain.asset))
+      throw new Error('Expected distinct open chains of the same road type');
+    used.add(chain);
+    asset=chain.asset;
+    const part=index<0?[...chain.points].reverse():chain.points;
+    const last=points.at(-1), first=part[0];
+    if(last && Math.hypot(last.x-first.x,last.y-first.y,last.z-first.z)>10)
+      throw new Error('Corridor gap exceeds 10 units');
+    points.push(...part);
+  }
+  return roadChains([{asset,closed:false,points:simplify(points,.85,.18)}],minimum);
+}
+
 export function roadChains(roads, min=2) {
+  if (!Number.isFinite(min) || min < 1.3) throw new Error("Invalid minimum road length");
   const key=p=>[p.x,p.y,p.z].join(',');
   const degree=new Map();
   for(const r of roads) for(const [i,p] of r.points.entries()){
@@ -134,9 +155,33 @@ export function roadChains(roads, min=2) {
     for(let i=r.closed?0:1;i<p.length-(r.closed?0:1);i++){
       const a=p.at(i-1),b=p[i],c=p[(i+1)%p.length];
       const angle=Math.atan2(b.x-a.x,b.z-a.z)-Math.atan2(c.x-b.x,c.z-b.z);
+      if(Math.cos(angle)<-0.9999) throw new Error('Reversing road at OSM way '+r.osmWayId);
       if(Math.cos(angle)<0.5) warnings.push({from:b,to:c,kind:'sharp',way:r.osmWayId});
     }
     result.push(r);
+  }
+  // A scaled divided road may put two opposite road ribbons almost on top
+  // of one another. Index starts in 2-unit cells, then check both ends.
+  const starts = new Map();
+  const cell = x => Math.floor(x/2);
+  const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z);
+  for (const chain of result) {
+    const p = chain.points;
+    for (let i=0; i<p.length-(chain.closed?0:1); i++) {
+      const from=p[i], to=p[(i+1)%p.length];
+      const dx=to.x-from.x, dz=to.z-from.z;
+      let match;
+      for(let x=cell(to.x)-1;x<=cell(to.x)+1 && !match;x++)
+        for(let z=cell(to.z)-1;z<=cell(to.z)+1 && !match;z++)
+          match=starts.get([x,z].join(','))?.find(s=>
+            s.chain!==chain && distance(s.from,to)<2 && distance(s.to,from)<2 &&
+            dx*s.dx+dz*s.dz < -0.95*Math.hypot(dx,dz)*Math.hypot(s.dx,s.dz));
+      if(match) warnings.push({kind:'overlap',from,to,otherFrom:match.from,otherTo:match.to,
+        maxEndpointDistance:Math.max(distance(match.from,to),distance(match.to,from))});
+      const k=[cell(from.x),cell(from.z)].join(',');
+      if(!starts.has(k)) starts.set(k,[]);
+      starts.get(k).push({from,to,dx,dz,chain});
+    }
   }
   return {chains:result,warnings};
 }
@@ -189,6 +234,7 @@ function makePlan(osm, raster, options) {
   if (!roads.length) throw new Error('No usable roads in the selected extract and DEM coverage.');
   const geometry=roadChains(roads,options.minRoadLength);
   stats.geometry=geometry.warnings;
+  stats.chains=geometry.chains.map((r,i)=>({index:i+1,asset:r.asset,from:r.points[0],to:r.points.at(-1)}));
   stats.finalSegments=geometry.chains.reduce((n,r)=>n+r.points.length-(r.closed?0:1),0);
   return { roads, stats };
 }
@@ -208,7 +254,7 @@ async function image(plan) {
     '" fill="none" stroke="' + color + '" stroke-width="' + stroke + '" stroke-linecap="round"/>';
   const roads = plan.roads.map(road => line(road.closed ? [...road.points, road.points[0]] : road.points, colors[road.category], 3));
   const flags = plan.roads.flatMap(road => road.flags.map(flag => line([flag.from, flag.to], '#fc6574', 4)));
-  for(const w of plan.stats.geometry) flags.push(line([w.from,w.to],w.kind==='merged'?'#ffbd42':'#ff3388',7));
+  for(const w of plan.stats.geometry) flags.push(line([w.from,w.to],w.kind==='merged'?'#ffbd42':w.kind==='overlap'?'#b68cff':'#ff3388',7));
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="862">' +
     '<rect width="800" height="862" fill="#15222e"/>' + roads.join('') + flags.join('') +
     '<g fill="white" font-family="Arial" font-size="14">' +
@@ -273,8 +319,10 @@ export function registerGeoTools(tool, { work, placeRoads, sourceMap }) {
 
   tool('import_geo_roads', 'Write an existing geographic preview plan as a new ETS2 map draft. A plan with steep grades or incomplete data requires explicit acceptance. Multiple ways may share positions but are not automatically joined into intersections.', {
     planId: id, source: sourceMap.optional(), label: z.string().trim().min(1).max(160).optional(),
-    allowSteep: z.boolean().default(false), allowIncomplete: z.boolean().default(false)
-  }, async ({ planId, source, label, allowSteep, allowIncomplete }) => {
+    corridorOnly: z.array(z.number().int().min(-6000).max(6000)).min(1).max(6000).optional()
+      .describe('Import ONLY these 1-based stats.chains in order. Negative reverses. For verified two-way looks only. Bridges gaps up to 10 units.'),
+    allowOverlap: z.boolean().default(false), allowSteep: z.boolean().default(false), allowIncomplete: z.boolean().default(false)
+  }, async ({ planId, source, label, corridorOnly, allowOverlap, allowSteep, allowIncomplete }) => {
     const plan = JSON.parse(await fs.readFile(path.join(plans, planId + '.json'), 'utf8'));
     if (plan.roads.some(road => !road.asset)) throw new Error('Generate a preview with an ETS2 road token for every included category.');
     if (!allowSteep && plan.roads.some(road => road.steepSamples || road.steepSegments)) {
@@ -283,15 +331,19 @@ export function registerGeoTools(tool, { work, placeRoads, sourceMap }) {
     if (!allowIncomplete && (plan.stats.noElevation || plan.stats.missingGeometry || plan.stats.degenerate)) {
       throw new Error('The plan skipped roads with incomplete geometry, missing DEM coverage or sub-meter segments.');
     }
-    const {chains,warnings}=roadChains(plan.roads,plan.options.minRoadLength);
+    const geometry=roadChains(plan.roads,plan.options.minRoadLength);
+    const {chains,warnings}=corridorOnly ? singleCorridor(geometry,corridorOnly,plan.options.minRoadLength) : geometry;
     if(!chains.length || warnings.some(w=>w.kind==='blocked')) throw new Error('Short segment between protected nodes. Adjust calibration or minimum.');
+    const overlaps=warnings.filter(w=>w.kind==='overlap');
+    if(!allowOverlap && overlaps.length)
+      throw new Error(overlaps.length+' possible overlapping opposite segments. Review stats.geometry, adjust scale or explicitly set allowOverlap.');
     if(!allowSteep && chains.some(r=>grades(r.closed?[...r.points,r.points[0]]:r.points,plan.options.maxGrade).length))
       throw new Error('Merged road exceeds grade limit.');
     return placeRoads({
       source, label, view: plan.view,
-      placements: chains.map(road => ({ kind: 'road', smooth:true, asset: road.asset, closed: road.closed, points: road.points,
+      placements: chains.map(road => ({ kind: 'road', smooth:true, minRoadLength: plan.options.minRoadLength ?? 2, asset: road.asset, closed: road.closed, points: road.points,
         leftSize: plan.options.leftSize ?? 10, rightSize: plan.options.rightSize ?? 10 })),
-      geography: { planId, provenance: plan.provenance, calibration: plan.fit, options: plan.options,
+      geography: { planId, corridorOnly, provenance: plan.provenance, calibration: plan.fit, options: plan.options,
         ways: plan.roads.map(({ points, flags, ...road }) => road) }
     });
   });

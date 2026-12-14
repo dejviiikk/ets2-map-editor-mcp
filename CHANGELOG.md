@@ -1,3 +1,10 @@
+# 1.2.3 | Road Geometry & Reliability
+
+- Flag opposing ribbons and support explicit corridorOnly chain selection for two-way roads.
+- Align shared 3D tangents on open and closed chains and refresh them after road edits (#8).
+- Validate horizontal lengths and reject reversals. Test geometry after a TruckLib save and reload.
+- Select changed sectors automatically and reuse verified per-sector exports. Support forced refresh and cached preview.
+
 # 1.2.2 | Fast Recompute and road fixes
 
 - Persist job state, resume monitoring, cancel and detect process exit (#4).

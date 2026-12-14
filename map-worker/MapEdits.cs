@@ -39,10 +39,13 @@ static class MapEdits
                 var forward = node.ForwardItem as Road;
                 var backward = node.BackwardItem as Road;
                 var point = edit.Position!.Vector;
-                if ((forward is not null && Vector3.Distance(forward.ForwardNode.Position, point) < 1) ||
-                    (backward is not null && Vector3.Distance(backward.Node.Position, point) < 1))
+                if ((forward is not null && Horizontal(forward.ForwardNode.Position, point) < 1.3f) ||
+                    (backward is not null && Horizontal(backward.Node.Position, point) < 1.3f))
                     throw new InvalidDataException("Moving this node would collapse an adjacent road segment.");
                 node.Move(point);
+                Refresh(node);
+                if (forward is not null) Refresh(forward.ForwardNode);
+                if (backward is not null) Refresh(backward.Node);
                 forward?.Recalculate();
                 backward?.Recalculate();
                 break;
@@ -53,14 +56,21 @@ static class MapEdits
                     start.BackwardItem is not null)
                     throw new InvalidDataException("Select the free end and free start of two different road segments.");
                 if (Vector3.Distance(end.Position, start.Position) <= 0.1f)
+                {
                     end.Merge(start);
+                    Refresh(end);
+                }
                 else
                 {
                     if (edit.Asset is null)
                         throw new InvalidDataException("Supply a road type to bridge endpoints at different positions.");
+                    if (Horizontal(end.Position, start.Position) < 1.3f)
+                        throw new InvalidDataException("Road connector shorter than 1.3 horizontal units.");
                     var connector = Road.Add(map, end.Position, start.Position, edit.Asset);
                     end.Merge(connector.Node);
                     start.Merge(connector.ForwardNode);
+                    Refresh(start);
+                    Refresh(end);
                     connector.Recalculate();
                 }
                 Require<Road>(map, edit.Uid).Recalculate();
@@ -97,6 +107,35 @@ static class MapEdits
         }
         if (edit.Scale is not null) model.Scale = edit.Scale.Vector;
         if (edit.Shadows is bool shadows) model.Shadows = shadows;
+    }
+
+    static float Horizontal(Vector3 a, Vector3 b) => new Vector2(a.X-b.X, a.Z-b.Z).Length();
+
+    public static void AlignRoadNode(INode node, Road? prev, Road? next)
+    {
+        if (prev is null && next is null) return;
+        var incoming = prev ?? next!;
+        var outgoing = next ?? prev!;
+        static Vector3 Slope(Road r)
+        {
+            var d = r.ForwardNode.Position - r.Node.Position;
+            return d / new Vector2(d.X, d.Z).Length();
+        }
+        var a = Slope(incoming);
+        var b = Slope(outgoing);
+        var x = a.X+b.X;
+        var z = a.Z+b.Z;
+        if (x*x+z*z < 0.0002f) throw new InvalidDataException("Reversing road");
+        var grade = a.Y*b.Y <= 0 ? 0 : 2*a.Y*b.Y/(a.Y+b.Y);
+        node.FreeRotation = true;
+        node.Rotation = Quaternion.CreateFromYawPitchRoll(
+            MathF.Atan2(-x,-z), MathF.Atan(grade), 0);
+    }
+
+    static void Refresh(INode node)
+    {
+        if (node.ForwardItem is Prefab || node.BackwardItem is Prefab) return;
+        AlignRoadNode(node, node.BackwardItem as Road, node.ForwardItem as Road);
     }
 
     static INode RoadNode(Map map, RoadEndpoint endpoint)

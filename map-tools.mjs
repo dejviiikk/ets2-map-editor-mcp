@@ -386,8 +386,10 @@ export function registerMapTools(tool, { here, home, work, game, launchEditor, r
       const candidates=area.items.filter(i=>i.type==='Road').map(({points:[a,b]})=>{
         const dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz);
         const t=Math.max(.2,Math.min(.8,((view.x-a.x)*dx+(view.z-a.z)*dz)/(len*len)));
-        const pos={x:a.x+t*dx,y:a.y+t*(b.y-a.y)+.4,z:a.z+t*dz};
-        return {pos,len,angle:Math.atan2(-dx,-dz)*180/Math.PI,dist:Math.hypot(pos.x-view.x,pos.z-view.z)};
+        // Default look1 includes a median. Start on the right-hand carriageway.
+        const lateral=i.asset==='look1' && len>0 ? (reverse?-7:7)/len : 0;
+        const pos={x:a.x+t*dx-lateral*dz,y:a.y+t*(b.y-a.y)+.4,z:a.z+t*dz+lateral*dx};
+        return {pos,len,angle:Math.atan2(-dx,-dz)*180/Math.PI,dist:Math.hypot(a.x+t*dx-view.x,a.z+t*dz-view.z)};
       }).filter(c=>c.len>=5).sort((a,b)=>a.dist-b.dist);
       if(!candidates.length) throw new Error('No suitable road in view.');
       position=candidates[0].pos;
