@@ -89,3 +89,28 @@ The importer prepares road chains. Shared OSM node positions do not automaticall
 ### Divided highways at compressed scale
 
 For a verified two-way road look, inspect `stats.chains` in a fresh geographic preview. Pass `corridorOnly` to import **only** the chosen chains in sequence. Indices start at 1. Negative indices reverse a chain. The importer joins gaps up to 10 game units and simplifies at 0.85 horizontal and 0.18 vertical units. Review every bridge across a gap. Unselected branches and intersections are excluded. Indices belong to one plan and must be checked again after changing the input. Omit this option for normal imports.
+
+## Geographic World Builder (1.3.0)
+
+Place an OSM XML or Overpass JSON extract in `ETS2_WORK/geo`. Include all member ways and nodes or inline geometry. Call `preview_world_import` with a surveyed anchor. This illustrative anchor places the origin at game X/Z zero.
+
+```json
+{
+  "osm": {"file":"island.osm"},
+  "calibration": {"anchors":[{"lat":37,"lon":-25,"x":0,"z":0}]},
+  "denominator": 19,
+  "spacing": 25,
+  "landAsset": "0"
+}
+```
+
+- Choose denominator 19 or 10. The default simplification tolerance is 0.75 game units (14.25 or 7.5 real meters). Set `toleranceMeters` to override. Use local extracts within 250 km of the anchor.
+- Closed coastline, island/islet, landuse, area, natural land/water, reservoir, riverbank and multipolygon features are supported. Open coastline becomes a two-unit strip. Supply complete rings for islands. Filter unrelated multipolygons before import since unclassified relations become land. Inspect topology after simplification.
+- Optional `dem` uses the road import dataset schema. Heights are sampled at strip endpoints using the calibrated vertical scale and offset. Without a DEM the ground uses the offset. Water uses absolute game Y `waterLevel` (default 0). Supply a verified `waterAsset` terrain token to import water. These surfaces have no simulated water physics.
+- Inspect `world-plans/<planId>/preview.png` (pale overlay shows generated strips), transparent `outline.svg` (game X/Z viewBox), and `plan.json` (sector keys are floor(X/4000),floor(Z/4000)). The SVG preserves unsplit outlines for background artwork. It is an intermediate asset and cannot be loaded directly as an ETS2 map texture.
+- Call `import_world_plan` with the returned `planId` and optionally an existing `source` as for road imports. It creates a new draft. Terrain approximates the clipped polygons with horizontal strips. Reduce `spacing` in game units for finer detail. Thin features may disappear between rows. Missing DEM samples and strips shorter than 2 or narrower than 1 require explicit `allowIncomplete: true`. Split large jobs above 20,000 strips.
+
+### ProMods Europe 2.85 background check
+
+Local inspection of `promods-eu-def-v285.scs/def/map_data.sii` found UI map center (66700, -24700), size (8127, 7928) real km and camera limits ±240000 on both axes. `insideProMods285Camera` checks only these camera limits. The draft and SVG leave the shared map definition and texture untouched. A replacement background would need registration against known locations on the actual texture, compositing with the active background and in-game checks at multiple zoom levels. Camera coverage alone cannot establish alignment or mod load-order compatibility.
+

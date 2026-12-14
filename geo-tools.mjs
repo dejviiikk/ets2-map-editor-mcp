@@ -1,3 +1,4 @@
+import { registerWorld } from './world.mjs';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -265,6 +266,7 @@ async function image(plan) {
 }
 
 export function registerGeoTools(tool, { work, placeRoads, sourceMap }) {
+  registerWorld(tool, { work, placeRoads, sourceMap, calibration, osmDataset, dem, token, id, readInput, decode, gridFrom });
   const plans = path.join(work, 'geo-plans');
   tool('calibrate_geo_projection', 'Fit a local WGS84 to ETS2 calibration. Scale is game units per geographic meter. One anchor requires an explicit scale. Returns residual errors.', {
     calibration

@@ -1,3 +1,8 @@
+# 1.3.0 | Geographic World Builder
+
+- Preview OSM coasts, polygons, islands and water at 1:19 or 1:10, export SVG outlines and sector fragments, and create terrain drafts with optional DEM sampling.
+- Check preview bounds against the ProMods Europe 2.85 camera limits.
+
 # 1.2.3 | Road Geometry & Reliability
 
 - Flag opposing ribbons and support explicit corridorOnly chain selection for two-way roads.

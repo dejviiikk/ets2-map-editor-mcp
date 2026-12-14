@@ -1,7 +1,7 @@
 import { SaxesParser } from 'saxes';
 import { fromArrayBuffer } from 'geotiff';
 
-function coordinates(lat, lon) {
+export function coordinates(lat, lon) {
   if (lat === undefined || lon === undefined || lat === null || lon === null || lat === '' || lon === '') {
     throw new Error('Missing geographic coordinates.');
   }
@@ -20,11 +20,13 @@ function xmlElements(xml) {
     if (name === 'osm') root = true;
     if (name === 'node') elements.push({ type: 'node', id: a.id, lat: a.lat, lon: a.lon });
     if (name === 'way') way = { type: 'way', id: a.id, nodes: [], tags: Object.create(null) };
+    if (name === 'relation') way = { type: name, id: a.id, members: [], tags: Object.create(null) };
+    if (way && name === 'member') way.members.push(a);
     if (way && name === 'nd') way.nodes.push(a.ref);
     if (way && name === 'tag') way.tags[a.k] = a.v;
   });
   parser.on('closetag', ({ name }) => {
-    if (name === 'way' && way) {
+    if (name === way?.type) {
       elements.push(way);
       way = undefined;
     }
@@ -34,7 +36,7 @@ function xmlElements(xml) {
   return elements;
 }
 
-export function readOsm(text) {
+export function osmElements(text) {
   const content = text.replace(/^\uFEFF/, '').trimStart();
   const elements = content.startsWith('<')
     ? xmlElements(content)
@@ -42,6 +44,11 @@ export function readOsm(text) {
   if (!Array.isArray(elements) || elements.length > 500_000) throw new Error('Expected an OSM XML or Overpass JSON extract with at most 500,000 elements.');
   const nodes = new Map(elements.filter(element => element.type === 'node' && element.visible !== false)
     .map(element => [String(element.id), coordinates(element.lat, element.lon)]));
+  return { elements, nodes };
+}
+
+export function readOsm(text) {
+  const { elements, nodes } = osmElements(text);
   const ways = [];
   const skipped = { missingGeometry: 0, excluded: 0 };
   for (const element of elements) {

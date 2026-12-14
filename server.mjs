@@ -17,7 +17,7 @@ const home = path.resolve(process.env.ETS2_HOME ?? path.join(os.homedir(), 'Docu
 const work = path.resolve(process.env.ETS2_WORK ?? path.join(here, 'data'));
 const extractor = process.env.ETS2_EXTRACTOR ?? path.join(here, 'scs_extractor.exe');
 const exe = path.join(game, 'bin', 'win_x64', 'eurotrucks2.exe');
-const server = new McpServer({ name: 'ets2-map-tools', version: '1.2.3' }, {
+const server = new McpServer({ name: 'ets2-map-tools', version: '1.3.0' }, {
   instructions: 'ETS2 map modding workflow. Find asset IDs in definitions. Use preview_map_area to see saved map positions. Use place_map_items to add models and road chains in a new draft based on a saved map, then inspect the returned image and stage the draft for the official editor. The preview is schematic. Editor scripts are files for the mapper to run in the game console.'
 });
 

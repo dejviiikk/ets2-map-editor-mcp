@@ -75,6 +75,19 @@ test('geographic MCP preview, slope guard, and attributed sector import', async 
     });
     await fs.writeFile(path.join(work, 'geo', 'sample.tif'), Buffer.from(tiff));
     await client.connect(transport);
+    const geometry = [[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]].map(([x,y])=>({lat:37+y*0.0007,lon:-25+x*0.0007}));
+    await fs.writeFile(path.join(work,'geo','island.json'),JSON.stringify({
+      elements:[{type:'way',id:1,tags:{natural:'coastline'},geometry}]
+    }));
+    const world = value(await call('preview_world_import',{
+      osm:{file:'island.json'}, calibration:{anchors:[{...coordinates,x:0,z:0}]}, denominator:10,dem,spacing:5
+    }));
+    assert.equal(world.sectorCount,4);
+    assert.deepEqual(world.layers,['island']);
+    const plan = JSON.parse(await fs.readFile(path.join(world.directory,'plan.json')));
+    assert.ok(plan.placements.some(p=>p.points[0].y!==p.points[1].y));
+    assert.ok(world.missingDEM>0);
+    assert.ok((await call('import_world_plan',{planId:world.planId})).isError);
     const height = value(await call('sample_dem_height', { dem, points: [coordinates] }));
     assert.equal(height.points[0].elevation, 100);
     const tiffHeight = value(await call('sample_dem_height', {
@@ -93,6 +106,8 @@ test('geographic MCP preview, slope guard, and attributed sector import', async 
     assert.ok(preview.stats.sampled > preview.stats.importedNodes);
     assert.equal(preview.steepWays, 1);
     await assert.rejects(fs.stat(path.join(work, 'map-drafts')), { code: 'ENOENT' });
+    const terrain = value(await call('import_world_plan',{planId:world.planId,allowIncomplete:true}));
+    assert.equal(terrain.writtenSectors.length,3);
     const denied = await call('import_geo_roads', { planId: preview.planId });
     assert.ok(denied.isError);
     assert.match(denied.content[0].text, /steep grades/);
